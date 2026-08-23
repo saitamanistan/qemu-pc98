@@ -8,6 +8,7 @@ CC      ?= gcc
 OBJCOPY ?= objcopy
 
 SRC_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
+QEMU_BLOB_DIR ?= $(abspath $(SRC_DIR)../../pc-bios)
 
 CFLAGS  := -m16 -march=i486 -ffreestanding -Wall -Werror -Os -fno-pie
 LDFLAGS := -nostdlib -Wl,--build-id=none,-T,$(SRC_DIR)bank.lds,-m,elf_i386,-no-pie
@@ -22,10 +23,13 @@ font: pc98font.bin
 pc98font.bin: $(SRC_DIR)makefont.py $(UNIFONT_BDF)
 	python3 $< $@
 
-qemu-blobs: all font
-	cp pc98itf.bin pc98ide.bin pc98scsi.bin pc98pci.bin pc98bios.bin pc98basic.bin \
-		pc98font.bin \
-		$(SRC_DIR)../../pc-bios/
+qemu-blobs: all
+	@test -f pc98font.bin || { \
+		echo "pc98font.bin is missing; run 'make font' with $(UNIFONT_BDF) available" >&2; \
+		exit 1; \
+	}
+	mkdir -p $(QEMU_BLOB_DIR)
+	cp $(BANKS) pc98font.bin $(QEMU_BLOB_DIR)/
 
 %.o: $(SRC_DIR)%.S
 	$(CC) $(CFLAGS) -I$(SRC_DIR) -c -o $@ $<
@@ -52,10 +56,10 @@ pc98bios.bin: bios.img
 pc98basic.bin: basic.img
 	$(OBJCOPY) -O binary --pad-to 0x8000 --gap-fill 0xff $< $@
 
+# The generated font is checked in because its BDF input is not bundled.
 clean:
 	rm -f *.o *.img pc98itf.bin pc98ide.bin pc98scsi.bin pc98pci.bin pc98bios.bin
 	rm -f pc98basic.bin
-	rm -f pc98font.bin
 
 .PHONY: all font qemu-blobs clean
 .PRECIOUS: %.o %.img
