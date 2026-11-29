@@ -75,7 +75,6 @@
 	.equ	KB_COUNT,	0x0528
 	.equ	KB_KEY_STATE,	0x052a
 	.equ	KB_SHIFT,	0x053a
-	.equ	KB_LAYOUT,	0x05fa	/* 0 = PC-98 JIS, 1 = US; filled by QEMU */
 	.equ	CRT_RASTER,	0x053b
 	.equ	CRT_MODE,	0x053c
 	.equ	CRT_CURSOR,	0x053d
@@ -3958,55 +3957,23 @@ shift_table:
 	.byte	'_', 0x20
 
 /*
- * Translate a scan code to ASCII for the selected host keyboard layout.
- * In: AH = PC-98 scan code, DL = shift state.  Out: AL = ASCII, or zero
- * when the code has no character.  KB_LAYOUT is 0 for the PC-98 JIS
- * tables above and 1 for a US host keyboard, whose key caps do not match
- * the JIS positions (for example the "=" key is 0Dh on AT keyboards but
- * PC-98 has no unshifted "=").
+ * Translate a scan code to ASCII using the PC-98 JIS tables.  In: AH =
+ * PC-98 scan code, DL = shift state.  Out: AL = ASCII, or zero when the
+ * code has no character.  (QEMU substitutes US tables in the ROM image
+ * when the host keyboard layout is US; the firmware itself is JIS.)
  */
 keyboard_ascii_translate:
 	pushw	%bx
 	movzbl	%ah, %ebx
-	cmpb	$0, KB_LAYOUT
-	jne	1f
 	cmpb	$(ascii_table_end - ascii_table), %ah
 	jae	9f
 	movb	%cs:(ascii_table - FD80_FILE_BASE)(%bx), %al
 	testb	$0x01, %dl
 	jz	9f
 	movb	%cs:(shift_table - FD80_FILE_BASE)(%bx), %al
-	jmp	9f
-1:
-	cmpb	$(us_ascii_table_end - us_ascii_table), %ah
-	jae	9f
-	movb	%cs:(us_ascii_table - FD80_FILE_BASE)(%bx), %al
-	testb	$0x01, %dl
-	jz	9f
-	movb	%cs:(us_shift_table - FD80_FILE_BASE)(%bx), %al
 9:
 	popw	%bx
 	ret
-
-/*
- * US keyboard tables, indexed by the PC-98 scan code produced for the
- * same physical key.  Index 35h is the Hankaku/Zenkaku position, which a
- * US keyboard uses for "`"/"~"; Ctrl+XFER (35h) still toggles the FEP.
- */
-us_ascii_table:
-	.byte	0x00, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0x2d
-	.byte	0x3d, 0x00, 0x08, 0x09, 0x71, 0x77, 0x65, 0x72, 0x74, 0x79, 0x75, 0x69
-	.byte	0x6f, 0x70, 0x5b, 0x5d, 0x0d, 0x61, 0x73, 0x64, 0x66, 0x67, 0x68, 0x6a
-	.byte	0x6b, 0x6c, 0x3b, 0x27, 0x5c, 0x7a, 0x78, 0x63, 0x76, 0x62, 0x6e, 0x6d
-	.byte	0x2c, 0x2e, 0x2f, 0x00, 0x20, 0x60
-us_ascii_table_end:
-us_shift_table:
-	.byte	0x00, 0x21, 0x40, 0x23, 0x24, 0x25, 0x5e, 0x26, 0x2a, 0x28, 0x29, 0x5f
-	.byte	0x2b, 0x00, 0x08, 0x09, 0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49
-	.byte	0x4f, 0x50, 0x7b, 0x7d, 0x0d, 0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4a
-	.byte	0x4b, 0x4c, 0x3a, 0x22, 0x7c, 0x5a, 0x58, 0x43, 0x56, 0x42, 0x4e, 0x4d
-	.byte	0x3c, 0x3e, 0x3f, 0x00, 0x20, 0x7e
-us_shift_table_end:
 
 /*
  * Encode Ctrl+XFER (scan code 35h with CTRL) as B500h, matching real NEC BIOS

@@ -110,7 +110,6 @@ struct Pc98MachineState {
     uint8_t shutdown_index;
     uint8_t ioapic_id;
     bool pegc_enabled;
-    bool kbd_layout_us;
     bool coregraph_enabled;
     bool smp_enabled;
     uint8_t memsw4;
@@ -143,25 +142,6 @@ static bool pc98_machine_get_pegc(Object *obj, Error **errp)
 static void pc98_machine_set_pegc(Object *obj, bool value, Error **errp)
 {
     PC98_MACHINE(obj)->pegc_enabled = value;
-}
-
-static char *pc98_machine_get_kbd_layout(Object *obj, Error **errp)
-{
-    return g_strdup(PC98_MACHINE(obj)->kbd_layout_us ? "us" : "jp");
-}
-
-static void pc98_machine_set_kbd_layout(Object *obj, const char *value,
-                                        Error **errp)
-{
-    Pc98MachineState *pms = PC98_MACHINE(obj);
-
-    if (!strcmp(value, "us")) {
-        pms->kbd_layout_us = true;
-    } else if (!strcmp(value, "jp")) {
-        pms->kbd_layout_us = false;
-    } else {
-        error_setg(errp, "kbd-layout must be 'jp' or 'us'");
-    }
 }
 
 static bool pc98_machine_get_coregraph(Object *obj, Error **errp)
@@ -533,7 +513,7 @@ static void pc98_devices_init(Pc98MachineState *pms)
                              machine->ram, machine->ram_size, &vga_regions,
                               pms->ide ? pc98_ide_connected(pms->ide) : 0,
                               pmc->has_pci, pmc->pegc_post_compat,
-                              pms->pegc_enabled, pms->kbd_layout_us,
+                              pms->pegc_enabled,
                               pc98_vga_select_ems, pms->vga);
     if (pms->smp_enabled) {
         pc98_mem_install_mptable(pms->mem, pms->ioapic_id,
@@ -768,13 +748,6 @@ static void pc98_class_init(ObjectClass *oc, const void *data)
         oc, "memsw4",
         "Memory switch byte 3, published at A3FEEh: the expansion-board "
         "switches (default: 08h, expansion sound board in use)");
-    object_class_property_add_str(oc, "kbd-layout",
-                                  pc98_machine_get_kbd_layout,
-                                  pc98_machine_set_kbd_layout);
-    object_class_property_set_description(
-        oc, "kbd-layout",
-        "Host keyboard layout for the compatibility BIOS: jp (default) or us");
-
     pmc->has_pci = false;
     pmc->has_wab = true;
     pmc->has_coregraph = false;
