@@ -32,6 +32,21 @@ class PC98FddBootTest(QemuSystemTest):
         'b800a08ec0bf140fb82000ab'
         'b800a28ec0bf140fb0e1aa'
         'fbf4ebfc')
+    # INT 18h AH=09h key-data checks for the compatibility BIOS: the JIS
+    # shifted table (Shift+'-'='=', Shift+'^'='`', Shift+'@'='~',
+    # Shift+'0'='0', Shift+'a'='A') and Ctrl+XFER=B500h.  Exits 0x2a on
+    # success and 0x2b on the first mismatch.  The debug-exit value is
+    # written with an 8-bit OUT so the low byte is exactly 0x2a/0x2b.
+    KEY_IPL = bytes.fromhex(
+        '31c08ed8'
+        'b00bb301b409cd183c3d7544'
+        'b00cb301b409cd183c607538'
+        'b01ab301b409cd183c7e752c'
+        'b00ab301b409cd183c307520'
+        'b01db301b409cd183c417514'
+        'b035b310b409cd183d00b57507'
+        'b02aba0105eef4'
+        'b02bba0105eef4')
     DEBUG_EXIT_STATUS = (0x2a << 1) | 1
     # INT 18h AH=0Ah, then a box top edge in TVRAM row 2: corner 99h,
     # four 95h horizontal rules, corner 98h, all with attribute E1h.
@@ -330,6 +345,14 @@ class PC98FddBootTest(QemuSystemTest):
             if int(ppm.readline()) != 255:
                 raise AssertionError('unexpected screendump depth')
             return width, height, ppm.read(width * height * 3)
+
+    def test_compat_bios_int18h_key_data(self):
+        # Exercise the firmware's INT 18h AH=09h key-data service, which
+        # is the same translation the keyboard IRQ uses for the BIOS key
+        # queue.  This needs no guest operating system or FEP, so a plain
+        # IPL can check the JIS shift table and Ctrl+XFER in isolation.
+        self.boot_floppy('pc98-bios-kbd.img', 2 * 80 * 15 * 512,
+                         ipl=self.KEY_IPL)
 
     def test_compat_bios_24plus1_status_row(self):
         # No guest operating system is needed.  The IPL puts 'S' in the

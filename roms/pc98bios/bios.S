@@ -1515,6 +1515,11 @@ int18_make_key_data:
 4:
 	andb	$0x1f, %al
 3:
+	/*
+	 * Apply the same Ctrl+XFER encoding as the IRQ queue path, using the
+	 * caller's shift state in DL, so AH=09h returns B500h for Ctrl+XFER.
+	 */
+	call	keyboard_ctrl_xfer
 	popw	%dx
 	popw	%si
 	popw	%bx
@@ -4008,7 +4013,13 @@ keyboard_ascii_translate:
  * overflow.
  */
 keyboard_ctrl_xfer:
-	testb	$0x10, KB_SHIFT
+	/*
+	 * DL carries the shift state: IRQ1 loads KB_SHIFT into DL before the
+	 * ASCII translation, and INT 18h AH=09h passes its caller's BL there.
+	 * Testing DL keeps both paths consistent without touching the live
+	 * shift byte that the AH=09h caller must not change.
+	 */
+	testb	$0x10, %dl
 	jz	1f
 	cmpb	$0x35, %ah		/* Ctrl+XFER -> B500h */
 	jne	1f
