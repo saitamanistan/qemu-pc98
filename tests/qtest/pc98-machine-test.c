@@ -8,6 +8,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
+#include "hw/input/pc98-kbd-keymap.h"
 
 #define PC98_IDE_DATA     0x640
 #define PC98_IDE_NSECTOR  0x644
@@ -790,6 +791,47 @@ static void test_pc98_keyboard_status(void)
     g_assert_cmphex(qtest_inb(qts, PC98_KBD_STATUS) & 0x85, ==, 0x85);
 
     qtest_quit(qts);
+}
+
+/*
+ * The keyboard device maps the host layout character (keysym) to the PC-98
+ * key and shift level that produce it, so non-JIS layouts work without
+ * per-layout tables.  Check a few keys where the US character does not sit
+ * on the same PC-98 shift level as the key legend.
+ */
+static void test_pc98_keyboard_char_map(void)
+{
+    uint8_t code = 0xff;
+    bool shift = false;
+
+    /* US "=" is the shifted PC-98 "-" key. */
+    g_assert_true(pc98_kbd_char_to_key('=', &code, &shift));
+    g_assert_cmphex(code, ==, 0x0b);
+    g_assert_true(shift);
+
+    /* US "@" (Shift+2) is the unshifted PC-98 "@" key. */
+    g_assert_true(pc98_kbd_char_to_key('@', &code, &shift));
+    g_assert_cmphex(code, ==, 0x1a);
+    g_assert_false(shift);
+
+    /* Letters stay on their position and follow Shift. */
+    g_assert_true(pc98_kbd_char_to_key('A', &code, &shift));
+    g_assert_cmphex(code, ==, 0x1d);
+    g_assert_true(shift);
+    g_assert_true(pc98_kbd_char_to_key('a', &code, &shift));
+    g_assert_cmphex(code, ==, 0x1d);
+    g_assert_false(shift);
+
+    /* Backquote is Shift+^, tilde is Shift+@ on the PC-98 layout. */
+    g_assert_true(pc98_kbd_char_to_key('`', &code, &shift));
+    g_assert_cmphex(code, ==, 0x0c);
+    g_assert_true(shift);
+    g_assert_true(pc98_kbd_char_to_key('~', &code, &shift));
+    g_assert_cmphex(code, ==, 0x1a);
+    g_assert_true(shift);
+
+    /* Characters outside JIS keep the physical-key fallback. */
+    g_assert_false(pc98_kbd_char_to_key(0xe9, &code, &shift));
 }
 
 static void test_pc98_fdc_2hd_1024_pio_read(void)
@@ -1717,6 +1759,8 @@ int main(int argc, char **argv)
                    test_pc98_fdc_2hd_1024_dma_read);
     qtest_add_func("/pc98/keyboard/status",
                    test_pc98_keyboard_status);
+    qtest_add_func("/pc98/keyboard/char-map",
+                   test_pc98_keyboard_char_map);
     qtest_add_func("/pc98/basic/rom-bank",
                    test_pc98_basic_rom_bank);
     qtest_add_func("/pc98/opna/pcm-fifo-irq",
