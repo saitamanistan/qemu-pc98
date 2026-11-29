@@ -201,11 +201,16 @@ status row after the FEP is switched off and clears only the mode indicators
 to the right.  QEMU therefore treats a row with no content beyond that label
 as inactive and falls back to the first page's last row, which keeps the
 command processor's key indicators (``C1``, ``INS``, ``REP`` and so on)
-visible while the FEP is off.  NECAI also clears the indicators while a
-modifier such as Ctrl is held, so the same fallback applies and Ctrl alone
-does not leave the stale label on screen.  The keyboard device ignores host
-key-repeat events for Ctrl, so holding it sends one make/break pair instead
-of repeatedly redrawing the status row.
+visible while the FEP is off.
+
+NECAI also clears the indicators while Ctrl is held.  QEMU tracks whether
+Ctrl+XFER has enabled the FEP: with the FEP on, the label-only row stays
+selected so pressing Ctrl does not flip the bottom row to the page-0 key
+indicators; with the FEP off, Ctrl alone still shows those indicators and
+never leaves the stale label behind.  A Ctrl+XFER toggle keeps the previous
+row until Ctrl is released, when the new state becomes visible.  The
+keyboard device also ignores host key-repeat events for Ctrl, so holding it
+sends one make/break pair instead of repeatedly redrawing the status row.
 
 Disks
 -----

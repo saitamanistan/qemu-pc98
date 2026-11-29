@@ -38,6 +38,8 @@
 #include "hw/display/pc98-pegc.h"
 #include "hw/display/pc98-vga.h"
 #include "hw/i386/pc98.h"
+#include "hw/input/pc98-kbd.h"
+#include "system/address-spaces.h"
 #include "system/ioport.h"
 #include "system/memory.h"
 #include "system/reset.h"
@@ -4298,6 +4300,19 @@ static bool text_status_line_has_payload(VGAState *s)
     return false;
 }
 
+/*
+ * The compatibility BIOS keeps the keyboard shift state in its work area
+ * at 053Ah; bit 4 is Ctrl.  NECAI clears its mode indicators while Ctrl
+ * is held, and the label-only row must stay selected then if the FEP is
+ * on.  Without this check the display would fall back to the page-0 key
+ * indicators on every Ctrl press.
+ */
+static bool text_status_ctrl_held(void)
+{
+    return address_space_ldub(&address_space_memory, 0x053a,
+                              MEMTXATTRS_UNSPECIFIED, NULL) & 0x10;
+}
+
 static void render_chr_screen(VGAState *s)
 {
     int pl, bl, cl;
@@ -4344,7 +4359,26 @@ static void render_chr_screen(VGAState *s)
         uint32_t len = (ra >> 20) & 0x3ff;
 
         if (sad == 0x1f00 && len) {
-            uint32_t base = text_status_line_has_payload(s) ? 0x1f00 : 0x0f00;
+            uint32_t base;
+
+            /*
+             * A row with mode indicators belongs to an active FEP.  While
+             * Ctrl is held NECAI clears those indicators, so keep the FEP
+             * row when the FEP is known to be on.  A Ctrl+XFER toggle in
+             * flight must not change the row mid-press: leave the previous
+             * display until Ctrl is released, when the new state (payload
+             * or page 0) becomes visible.  A label-only row with the FEP
+             * off is stale and falls back to the page-0 indicators.
+             */
+            if (text_status_line_has_payload(s)) {
+                pc98_kbd_fep_active = true;
+                base = 0x1f00;
+            } else if (text_status_ctrl_held() && pc98_kbd_fep_active &&
+                       !pc98_kbd_ctrl_xfer) {
+                base = 0x1f00;
+            } else {
+                base = 0x0f00;
+            }
 
             for (x = 0; x < 80; x++) {
                 s->gdc_chr.address[24][x] = base + x * 2;

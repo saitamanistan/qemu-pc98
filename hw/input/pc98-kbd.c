@@ -38,6 +38,9 @@
 #include "ui/input.h"
 #include "migration/vmstate.h"
 
+bool pc98_kbd_fep_active;
+bool pc98_kbd_ctrl_xfer;
+
 #define KBD_FIFO_SIZE      256
 
 /* deliver queued bytes ~8 ms apart */
@@ -245,6 +248,19 @@ static void kbd_set_guest_shift(Pc98KbdState *s, bool on)
     s->guest_shift = on;
 }
 
+/*
+ * Ctrl+XFER toggles the FEP.  Remember the new state, and that a toggle
+ * happened during the current Ctrl press, so the display can keep the old
+ * row until Ctrl is released.
+ */
+static void pc98_kbd_note_fep_toggle(Pc98KbdState *s, uint8_t code, bool down)
+{
+    if (down && s->ctrl_down && code == 0x35) {
+        pc98_kbd_fep_active = !pc98_kbd_fep_active;
+        pc98_kbd_ctrl_xfer = true;
+    }
+}
+
 static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
                            QemuInputEvent *evt)
 {
@@ -293,6 +309,8 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
         if (evt->key.down && s->ctrl_down) {
             return;
         }
+        /* A new Ctrl press starts a fresh Ctrl+XFER window. */
+        pc98_kbd_ctrl_xfer = false;
         s->ctrl_down = evt->key.down;
     }
     if (evt->key.down) {
@@ -320,6 +338,7 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
              * used so the release can send the matching break even when the
              * shifted and unshifted forms live on different PC-98 keys.
              */
+            pc98_kbd_note_fep_toggle(s, code, true);
             kbd_set_guest_shift(s, need);
             kbd_enqueue(s, code);
             if (!(set1 & 0xff00)) {
@@ -356,6 +375,7 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
     if (keycode == 0xff) {
         return;
     }
+    pc98_kbd_note_fep_toggle(s, keycode, evt->key.down);
 
     if (!evt->key.down) {
         if (s->key_down[keycode]) {
@@ -562,6 +582,8 @@ static void pc98_kbd_reset(DeviceState *dev)
     s->guest_shift = false;
     s->ctrl_down = false;
     s->pending_valid = false;
+    pc98_kbd_fep_active = false;
+    pc98_kbd_ctrl_xfer = false;
     memset(s->sent_code, 0, sizeof(s->sent_code));
 
     s->cfg_phase = CFG_AWAIT_MODE;
