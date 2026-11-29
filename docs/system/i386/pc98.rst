@@ -175,20 +175,15 @@ it, so either disable the IME or use Ctrl+Henkan.  The HMP ``sendkey``
 command has no ``zenkakuhankaku`` key name; ``grave_accent`` (AT set-1
 ``0x29``) selects the same key and ``katakanahiragana`` selects the Kana key.
 
-Host keyboards that are physically US-layout do not have the PC-98 JIS key
-positions.  Select the US character tables with ``-M pc9821,kbd-layout=us``
-(the option is also accepted on ``pc9801``)::
-
-   qemu-system-i386 -M pc9821,kbd-layout=us -L <romdir> \
-       -drive if=ide,format=raw,file=hdd.raw
-
-With ``kbd-layout=us`` the unshifted and shifted characters follow the US
-key caps (``=`` and ``+`` are on their own key, ``Shift+2`` is ``@``, and so
-on).  The ``Hankaku/Zenkaku`` position then produces a backquote and tilde,
-and Ctrl plus that key still sends ``Ctrl+XFER`` because the BIOS recognises
-scan code 35h before applying the character table.  The default remains
-``kbd-layout=jp``, which keeps the PC-98 JIS positions (``=`` is
-``Shift+-`` and ``Shift+2`` is ``"``).
+Host keyboards that are not PC-98 JIS layouts do not have the same key
+positions.  The keyboard device uses the character the host layout produced
+(the keysym) and searches the PC-98 JIS tables for a key and shift level that
+produce it, inserting a Shift make/break only when the two differ.  A US
+keyboard therefore types ``=``, ``+`` and ``@`` (``Shift+2``) on the keys
+their caps show, a UK or German layout follows its own symbols, and no
+per-layout setting or table is needed.  Characters that do not exist in JIS
+keep the physical-key fallback.  The ``Hankaku/Zenkaku`` position remains
+``XFER``, so Ctrl plus that key still sends ``Ctrl+XFER``.
 
 Japanese FEPs such as NECAI draw their input-mode indicator on the last text
 row, which hardware keeps in the second text page at ``1F00h``.  The

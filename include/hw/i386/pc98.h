@@ -77,7 +77,6 @@ Pc98MemState *pc98_mem_init(MemoryRegion *system_memory,
                             bool has_pci,
                             bool pegc_post_compat,
                             bool pegc_enabled,
-                            bool kbd_layout_us,
                             void (*ems_select)(void *opaque, uint32_t value),
                             void *ems_opaque);
 

@@ -242,8 +242,6 @@ struct Pc98MemState {
     bool compatibility_bios;
     bool pegc_post_compat;     /* NEC Xa7 ROM packed-pixel POST path */
     bool pegc_enabled;         /* full PEGC selected by the machine property */
-    bool kbd_layout_us;        /* host keyboard is US, not PC-98 JIS */
-    MemoryRegion kbd_layout_io; /* 1-byte read-only layout flag at 05FAh */
     uint8_t d000_shadow;      /* PCI reg 0x64: D000 shadow-RAM enable bits */
     uint8_t bios_probe_write; /* PCI config 0x69 bit 4 */
     uint8_t f8e90_reset;
@@ -628,33 +626,6 @@ static void mem_patch_bios_workarea(Pc98MemState *s)
         }
     }
 }
-
-/* 1-byte read-only view of the host keyboard layout for the BIOS at 05FAh */
-static uint64_t mem_kbd_layout_read(void *opaque, hwaddr addr, unsigned size)
-{
-    Pc98MemState *s = opaque;
-
-    return s->kbd_layout_us ? 1 : 0;
-}
-
-static void mem_kbd_layout_write(void *opaque, hwaddr addr, uint64_t value,
-                                 unsigned size)
-{
-    /* Firmware work-area clears must not hide the selected layout. */
-}
-
-static const MemoryRegionOps mem_kbd_layout_ops = {
-    .read = mem_kbd_layout_read,
-    .write = mem_kbd_layout_write,
-    .impl = {
-        .min_access_size = 1,
-        .max_access_size = 1,
-    },
-    .valid = {
-        .min_access_size = 1,
-        .max_access_size = 1,
-    },
-};
 
 /* --- I/O ports --- */
 
@@ -1338,7 +1309,6 @@ Pc98MemState *pc98_mem_init(MemoryRegion *system_memory,
                             bool has_pci,
                             bool pegc_post_compat,
                             bool pegc_enabled,
-                            bool kbd_layout_us,
                             void (*ems_select)(void *opaque, uint32_t value),
                             void *ems_opaque)
 {
@@ -1351,7 +1321,6 @@ Pc98MemState *pc98_mem_init(MemoryRegion *system_memory,
     s->has_pci = has_pci;
     s->pegc_post_compat = pegc_post_compat && !pegc_enabled;
     s->pegc_enabled = pegc_enabled;
-    s->kbd_layout_us = kbd_layout_us;
     s->cbus_option_roms = g_ptr_array_new();
     s->cbus_rom_gate = !has_pci;
     s->sys16m = 1;
@@ -1403,17 +1372,6 @@ Pc98MemState *pc98_mem_init(MemoryRegion *system_memory,
     memory_region_init_alias(&s->ram_base, NULL, "pc98.ram-base",
                              ram, 0, 0x80000);
     memory_region_add_subregion(&s->lowmem, 0, &s->ram_base);
-
-    /*
-     * The compatibility BIOS reads the host keyboard layout from 05FAh.
-     * Keep the flag in a read-only window so the firmware's work-area
-     * clear (which runs at different times on pc9801 and pc9821) cannot
-     * erase it.
-     */
-    memory_region_init_io(&s->kbd_layout_io, NULL, &mem_kbd_layout_ops, s,
-                          "pc98.kbd-layout", 1);
-    memory_region_add_subregion_overlap(&s->lowmem, 0x5fa,
-                                        &s->kbd_layout_io, 2);
 
     mem_build_window(s, 0, 0x80000, vga);
     mem_build_window(s, 1, 0xa0000, vga);

@@ -130,6 +130,12 @@ struct Pc98KbdState {
     /* keyboard-side state */
     uint8_t lock_flags;
     uint8_t key_down[128];
+    bool host_shift;
+    bool guest_shift;
+    bool pending_valid;
+    bool pending_shift;
+    uint8_t pending_code;
+    uint8_t sent_code[128];
 
     /* 8251 USART state */
     uint8_t cfg_phase;
@@ -223,6 +229,20 @@ static void kbd_handle_command(Pc98KbdState *s, uint8_t value)
     }
 }
 
+/*
+ * Force the guest-visible Shift state.  The compatibility BIOS derives its
+ * shift byte from the Shift make/break codes, so the US layout can borrow
+ * shifted PC-98 keys for characters such as "=" and "+".
+ */
+static void kbd_set_guest_shift(Pc98KbdState *s, bool on)
+{
+    if (s->guest_shift == on) {
+        return;
+    }
+    kbd_enqueue(s, on ? 0x70 : 0xf0);
+    s->guest_shift = on;
+}
+
 static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
                            QemuInputEvent *evt)
 {
@@ -239,6 +259,40 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
     set1 = qemu_input_map_linux_to_atset1[evt->key.key];
     if (set1 == 0) {
         return;
+    }
+
+    if (!(set1 & 0xff00) && (set1 == 0x2a || set1 == 0x36)) {
+        /* left/right Shift: keep the synthetic shift state in step */
+        s->host_shift = evt->key.down;
+        kbd_set_guest_shift(s, s->host_shift);
+        s->pending_valid = false;
+        return;
+    }
+    if (evt->key.down) {
+        if (s->pending_valid) {
+            uint8_t code = s->pending_code;
+            bool need = s->pending_shift;
+
+            s->pending_valid = false;
+            kbd_set_guest_shift(s, need);
+            kbd_enqueue(s, code);
+            if (!(set1 & 0xff00)) {
+                s->sent_code[set1 & 0x7f] = code;
+            }
+            return;
+        }
+    } else {
+        s->pending_valid = false;
+        if (!(set1 & 0xff00)) {
+            uint8_t code = s->sent_code[set1 & 0x7f];
+
+            if (code) {
+                kbd_enqueue(s, code | 0x80);
+                s->sent_code[set1 & 0x7f] = 0;
+                kbd_set_guest_shift(s, s->host_shift);
+                return;
+            }
+        }
     }
 
     if ((set1 & 0xff00) == 0xe000) {
@@ -282,82 +336,66 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
 }
 
 /*
- * SDL keycodes below 0x80 are the unmodified character printed on the host
- * key.  Translate those symbols to the corresponding keys on the PC-98 JIS
- * layout instead of blindly treating a US keyboard as though its physical
- * punctuation keys had JIS legends.  The Linux keycodes returned here are
- * deliberately fed through the normal AT-set1-to-PC-98 path above, keeping a
- * single implementation of make/break and lock-key handling.
- *
- * This correspondence follows the SDL keyboard map used by NP21/W.  Symbols
- * with no direct PC-98 key retain the physical-key fallback.
+ * PC-98 JIS character tables, a copy of the data the compatibility BIOS
+ * uses.  The host layout is not assumed: QEMU receives the character the
+ * host produced (keysym) and searches these tables for a PC-98 key and
+ * shift level that produce it.  That covers US, UK, German, French and any
+ * other layout whose characters exist in JIS, without per-layout tables.
+ */
+static const uint8_t jis_ascii[0x35] = {
+    0x1b, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0x2d,
+    0x5e, 0x5c, 0x08, 0x09, 0x71, 0x77, 0x65, 0x72, 0x74, 0x79, 0x75, 0x69,
+    0x6f, 0x70, 0x40, 0x5b, 0x0d, 0x61, 0x73, 0x64, 0x66, 0x67, 0x68, 0x6a,
+    0x6b, 0x6c, 0x3b, 0x3a, 0x5d, 0x7a, 0x78, 0x63, 0x76, 0x62, 0x6e, 0x6d,
+    0x2c, 0x2e, 0x2f, 0x00, 0x20,
+};
+static const uint8_t jis_shift[0x35] = {
+    0x1b, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x30, 0x3d,
+    0x60, 0x7c, 0x08, 0x09, 0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49,
+    0x4f, 0x50, 0x7e, 0x7b, 0x0d, 0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4a,
+    0x4b, 0x4c, 0x2b, 0x2a, 0x7d, 0x5a, 0x58, 0x43, 0x56, 0x42, 0x4e, 0x4d,
+    0x3c, 0x3e, 0x3f, 0x5f, 0x20,
+};
+
+/*
+ * The input layer hands us the character the host layout produced (keysym)
+ * before the event, while the event itself carries only a physical keycode.
+ * Search the PC-98 JIS tables for a key and shift level that produce that
+ * character and leave the result for pc98_kbd_event(), which inserts a
+ * Shift make/break only when the required level differs from the host's.
+ * This adapts to any host layout whose characters exist in JIS; anything
+ * else keeps the physical-key fallback.
  */
 static unsigned int pc98_kbd_keycode_from_keysym(DeviceState *dev,
                                                   uint32_t keysym,
                                                   unsigned int keycode)
 {
-    static const uint16_t pc98_symbol_to_linux[128] = {
-        [' ']  = KEY_SPACE,
-        ['0']  = KEY_0,
-        ['1']  = KEY_1,
-        ['2']  = KEY_2,
-        ['3']  = KEY_3,
-        ['4']  = KEY_4,
-        ['5']  = KEY_5,
-        ['6']  = KEY_6,
-        ['7']  = KEY_7,
-        ['8']  = KEY_8,
-        ['9']  = KEY_9,
-        ['-']  = KEY_MINUS,
-        ['=']  = KEY_EQUAL,
-        ['^']  = KEY_EQUAL,
-        ['\\'] = KEY_YEN,
-        ['q']  = KEY_Q,
-        ['w']  = KEY_W,
-        ['e']  = KEY_E,
-        ['r']  = KEY_R,
-        ['t']  = KEY_T,
-        ['y']  = KEY_Y,
-        ['u']  = KEY_U,
-        ['i']  = KEY_I,
-        ['o']  = KEY_O,
-        ['p']  = KEY_P,
-        ['@']  = KEY_LEFTBRACE,
-        ['[']  = KEY_RIGHTBRACE,
-        ['a']  = KEY_A,
-        ['s']  = KEY_S,
-        ['d']  = KEY_D,
-        ['f']  = KEY_F,
-        ['g']  = KEY_G,
-        ['h']  = KEY_H,
-        ['j']  = KEY_J,
-        ['k']  = KEY_K,
-        ['l']  = KEY_L,
-        [';']  = KEY_SEMICOLON,
-        [':']  = KEY_APOSTROPHE,
-        [']']  = KEY_BACKSLASH,
-        ['z']  = KEY_Z,
-        ['x']  = KEY_X,
-        ['c']  = KEY_C,
-        ['v']  = KEY_V,
-        ['b']  = KEY_B,
-        ['n']  = KEY_N,
-        ['m']  = KEY_M,
-        [',']  = KEY_COMMA,
-        ['.']  = KEY_DOT,
-        ['/']  = KEY_SLASH,
-        ['_']  = KEY_RO,
-    };
-    unsigned int mapped;
+    Pc98KbdState *s = PC98_KBD(dev);
+    int i;
 
+    s->pending_valid = false;
     if (keysym == 0xa5) { /* Yen sign on macOS layouts */
-        return KEY_YEN;
+        keysym = '\\';
     }
-    if (keysym >= ARRAY_SIZE(pc98_symbol_to_linux)) {
-        return keycode;
+    if (keysym >= 0x20 && keysym < 0x7f) {
+        for (i = 0; i < ARRAY_SIZE(jis_ascii); i++) {
+            if (jis_ascii[i] == keysym) {
+                s->pending_code = i;
+                s->pending_shift = false;
+                s->pending_valid = true;
+                return keycode;
+            }
+        }
+        for (i = 0; i < ARRAY_SIZE(jis_shift); i++) {
+            if (jis_shift[i] == keysym) {
+                s->pending_code = i;
+                s->pending_shift = true;
+                s->pending_valid = true;
+                return keycode;
+            }
+        }
     }
-    mapped = pc98_symbol_to_linux[keysym];
-    return mapped ? mapped : keycode;
+    return keycode;
 }
 
 static const QemuInputHandler pc98_kbd_handler = {
@@ -493,6 +531,10 @@ static void pc98_kbd_reset(DeviceState *dev)
 
     s->lock_flags = 0;
     memset(s->key_down, 0, sizeof(s->key_down));
+    s->host_shift = false;
+    s->guest_shift = false;
+    s->pending_valid = false;
+    memset(s->sent_code, 0, sizeof(s->sent_code));
 
     s->cfg_phase = CFG_AWAIT_MODE;
     s->status_reg = KST_TXRDY | KST_TXEMPTY | KST_DSR;
@@ -531,6 +573,12 @@ static const VMStateDescription vmstate_pc98_kbd = {
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(lock_flags, Pc98KbdState),
         VMSTATE_UINT8_ARRAY(key_down, Pc98KbdState, 128),
+        VMSTATE_BOOL(host_shift, Pc98KbdState),
+        VMSTATE_BOOL(guest_shift, Pc98KbdState),
+        VMSTATE_BOOL(pending_valid, Pc98KbdState),
+        VMSTATE_BOOL(pending_shift, Pc98KbdState),
+        VMSTATE_UINT8(pending_code, Pc98KbdState),
+        VMSTATE_UINT8_ARRAY(sent_code, Pc98KbdState, 128),
         VMSTATE_UINT8(cfg_phase, Pc98KbdState),
         VMSTATE_UINT8(status_reg, Pc98KbdState),
         VMSTATE_BOOL(rts, Pc98KbdState),
