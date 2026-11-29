@@ -33,6 +33,7 @@
 #include "hw/core/irq.h"
 #include "hw/isa/isa.h"
 #include "hw/input/pc98-kbd.h"
+#include "hw/input/pc98-kbd-keymap.h"
 #include "system/ioport.h"
 #include "ui/input.h"
 #include "migration/vmstate.h"
@@ -378,28 +379,6 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
 }
 
 /*
- * PC-98 JIS character tables, a copy of the data the compatibility BIOS
- * uses.  The host layout is not assumed: QEMU receives the character the
- * host produced (keysym) and searches these tables for a PC-98 key and
- * shift level that produce it.  That covers US, UK, German, French and any
- * other layout whose characters exist in JIS, without per-layout tables.
- */
-static const uint8_t jis_ascii[0x35] = {
-    0x1b, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0x2d,
-    0x5e, 0x5c, 0x08, 0x09, 0x71, 0x77, 0x65, 0x72, 0x74, 0x79, 0x75, 0x69,
-    0x6f, 0x70, 0x40, 0x5b, 0x0d, 0x61, 0x73, 0x64, 0x66, 0x67, 0x68, 0x6a,
-    0x6b, 0x6c, 0x3b, 0x3a, 0x5d, 0x7a, 0x78, 0x63, 0x76, 0x62, 0x6e, 0x6d,
-    0x2c, 0x2e, 0x2f, 0x00, 0x20,
-};
-static const uint8_t jis_shift[0x35] = {
-    0x1b, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x30, 0x3d,
-    0x60, 0x7c, 0x08, 0x09, 0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49,
-    0x4f, 0x50, 0x7e, 0x7b, 0x0d, 0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4a,
-    0x4b, 0x4c, 0x2b, 0x2a, 0x7d, 0x5a, 0x58, 0x43, 0x56, 0x42, 0x4e, 0x4d,
-    0x3c, 0x3e, 0x3f, 0x5f, 0x20,
-};
-
-/*
  * The input layer hands us the character the host layout produced (keysym)
  * before the event, while the event itself carries only a physical keycode.
  * Search the PC-98 JIS tables for a key and shift level that produce that
@@ -414,37 +393,26 @@ static const uint8_t jis_shift[0x35] = {
  * than the host key position, which is what text input needs but means
  * punctuation can land on a different scan code than the host legend.
  *
- * The tables below are a copy of the firmware's JIS tables; keep them in
- * sync with roms/pc98bios/bios.S if the firmware tables ever change.
+ * The tables live in hw/input/pc98-kbd-keymap.h as a copy of the
+ * firmware's JIS tables; keep them in sync with roms/pc98bios/bios.S if
+ * the firmware tables ever change.
  */
 static unsigned int pc98_kbd_keycode_from_keysym(DeviceState *dev,
                                                   uint32_t keysym,
                                                   unsigned int keycode)
 {
     Pc98KbdState *s = PC98_KBD(dev);
-    int i;
+    uint8_t code;
+    bool shift;
 
     s->pending_valid = false;
     if (keysym == 0xa5) { /* Yen sign on macOS layouts */
         keysym = '\\';
     }
-    if (keysym >= 0x20 && keysym < 0x7f) {
-        for (i = 0; i < ARRAY_SIZE(jis_ascii); i++) {
-            if (jis_ascii[i] == keysym) {
-                s->pending_code = i;
-                s->pending_shift = false;
-                s->pending_valid = true;
-                return keycode;
-            }
-        }
-        for (i = 0; i < ARRAY_SIZE(jis_shift); i++) {
-            if (jis_shift[i] == keysym) {
-                s->pending_code = i;
-                s->pending_shift = true;
-                s->pending_valid = true;
-                return keycode;
-            }
-        }
+    if (pc98_kbd_char_to_key(keysym, &code, &shift)) {
+        s->pending_code = code;
+        s->pending_shift = shift;
+        s->pending_valid = true;
     }
     return keycode;
 }
