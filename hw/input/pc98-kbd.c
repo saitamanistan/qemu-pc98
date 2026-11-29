@@ -587,19 +587,25 @@ static int pc98_kbd_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_pc98_kbd = {
     .name = "pc98-kbd",
-    .version_id = 1,
+    /*
+     * Version 2 adds the host-layout character mapping state.  Version 1
+     * streams also carry the complete 8251 state, so keep accepting them;
+     * the new fields only exist while a keysym-mapped key is in flight and
+     * are skipped when loading an older stream.
+     */
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = pc98_kbd_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(lock_flags, Pc98KbdState),
         VMSTATE_UINT8_ARRAY(key_down, Pc98KbdState, 128),
-        VMSTATE_BOOL(host_shift, Pc98KbdState),
-        VMSTATE_BOOL(guest_shift, Pc98KbdState),
-        VMSTATE_BOOL(ctrl_down, Pc98KbdState),
-        VMSTATE_BOOL(pending_valid, Pc98KbdState),
-        VMSTATE_BOOL(pending_shift, Pc98KbdState),
-        VMSTATE_UINT8(pending_code, Pc98KbdState),
-        VMSTATE_UINT8_ARRAY(sent_code, Pc98KbdState, 128),
+        VMSTATE_BOOL_V(host_shift, Pc98KbdState, 2),
+        VMSTATE_BOOL_V(guest_shift, Pc98KbdState, 2),
+        VMSTATE_BOOL_V(ctrl_down, Pc98KbdState, 2),
+        VMSTATE_BOOL_V(pending_valid, Pc98KbdState, 2),
+        VMSTATE_BOOL_V(pending_shift, Pc98KbdState, 2),
+        VMSTATE_UINT8_V(pending_code, Pc98KbdState, 2),
+        VMSTATE_UINT8_ARRAY_V(sent_code, Pc98KbdState, 128, 2),
         VMSTATE_UINT8(cfg_phase, Pc98KbdState),
         VMSTATE_UINT8(status_reg, Pc98KbdState),
         VMSTATE_BOOL(rts, Pc98KbdState),
