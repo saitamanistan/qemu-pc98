@@ -38,6 +38,7 @@
 #include "hw/display/pc98-pegc.h"
 #include "hw/display/pc98-vga.h"
 #include "hw/i386/pc98.h"
+#include "system/address-spaces.h"
 #include "system/ioport.h"
 #include "system/memory.h"
 #include "system/reset.h"
@@ -4299,12 +4300,26 @@ static bool text_status_line_has_payload(VGAState *s)
 }
 
 /*
- * The compatibility BIOS puts the 25th row in its own partition at
- * 1F00h (second text page, last row).  FEPs such as NECAI write their
- * mode indicator there.  A row without indicators is stale (or the FEP
- * is off), so show the command processor's key indicators from page 0
- * instead.
- */static void render_chr_screen(VGAState *s)
+     * The compatibility BIOS puts the 25th row in its own partition at
+     * 1F00h (second text page, last row).  FEPs such as NECAI write their
+     * mode indicator there.  A row without indicators is stale (or the FEP
+     * is off), so show the command processor's key indicators from page 0
+     * instead.
+     */
+
+/*
+ * The compatibility BIOS keeps the keyboard shift state in its work area
+ * at 053Ah; bit 4 is Ctrl.  NECAI clears its mode indicators while Ctrl is
+ * held, and the label-only row must not be mistaken for a stale status
+ * line in that case: keep the FEP row selected until Ctrl is released.
+ */
+static bool text_status_ctrl_held(void)
+{
+    return address_space_ldub(&address_space_memory, 0x053a,
+                              MEMTXATTRS_UNSPECIFIED, NULL) & 0x10;
+}
+
+static void render_chr_screen(VGAState *s)
 {
     int pl, bl, cl;
     int sur, sdr;
@@ -4355,9 +4370,11 @@ static bool text_status_line_has_payload(VGAState *s)
             /*
              * A row with mode indicators belongs to an active FEP.  A
              * label-only row (FEP switched off) is stale, so fall back to
-             * the page-0 key indicators.
+             * the page-0 key indicators -- unless Ctrl is held, in which
+             * case NECAI has only cleared the indicators temporarily.
              */
-            if (text_status_line_has_payload(s)) {
+            if (text_status_ctrl_held() ||
+                text_status_line_has_payload(s)) {
                 base = 0x1f00;
             } else {
                 base = 0x0f00;
