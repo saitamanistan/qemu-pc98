@@ -1335,9 +1335,12 @@ static uint32_t *gdc_get_address(GDCState *s, int ofs, uint32_t mask,
             if (ofs == 2 && rowheight > 0) {
                 /*
                  * The text GDC stores the partition length in raster lines,
-                 * while the address table is indexed by character rows.
-                 * Convert with the current row height; the graphics GDC
-                 * keeps raster lines.
+                 * while this address table is indexed by character rows.
+                 * NP21W/NP2 divides the descriptor length by the row height
+                 * (>>4 for 16-line rows); do the same here so a guest that
+                 * programs a 24-row area plus a one-row status area gets the
+                 * rows it asked for.  The graphics GDC keeps raster lines,
+                 * so only the text path converts.
                  */
                 len /= rowheight;
             }
@@ -4299,6 +4302,11 @@ static void render_chr_screen(VGAState *s)
      * 1F00h (second text page, last row).  FEPs such as NECAI write their
      * mode indicator there; when it is still empty, keep showing the
      * command processor's key indicators from the main page's last row.
+     *
+     * Only partition 1 is touched, and only when it starts at 1F00h, so
+     * guests that use other display-area layouts are unaffected.  The
+     * check is repeated on every render because the FEP writes the status
+     * row directly to VRAM, which does not dirty the GDC scroll state.
      */
     {
         uint32_t ra = s->gdc_chr.ra[4] | ((uint32_t)s->gdc_chr.ra[5] << 8) |

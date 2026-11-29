@@ -600,6 +600,7 @@ crt_init:
 	 */
 	movb	$0x0d, %al		/* START */
 	outb	%al, $GDC_TEXT_CMD
+	/* Reserve the 25th row for the FEP status line from the start. */
 	call	text_areas_init
 	popw	%ax
 	ret
@@ -1173,6 +1174,12 @@ keyboard_irq:
 	pushw	%ax
 	pushw	%bx
 	pushw	%cx
+	/*
+	 * The ASCII translation below needs DL for the Shift state.  DOS keeps
+	 * live values in DX across IRQ1, so preserve it here; otherwise the
+	 * first Shift-modified key corrupts the interrupted program and input
+	 * stops.
+	 */
 	pushw	%dx
 	pushw	%ds
 	xorw	%ax, %ax
@@ -1197,9 +1204,12 @@ keyboard_irq:
 	orb	%ah, KB_KEY_STATE(%bx)
 
 	/*
-	 * Update the shift-state byte exposed by AH=02h.  Real PC-98 firmware
-	 * does not queue modifier-only presses (SHIFT, CAPS, KANA, GRPH, CTRL)
-	 * into KB_BUF.
+	 * Update the shift-state byte exposed by INT 18h AH=02h.  The
+	 * modifier make codes 70h (SHIFT), 71h (GRPH), 72h (KANA), 73h
+	 * (CAPS) and 74h (CTRL) only set their bit; real PC-98 firmware does
+	 * not also queue them as key data, so software that drains KB_BUF
+	 * never sees a bare modifier.  Right-hand SHIFT is reported as 7Dh
+	 * or 7Eh and sets the same bit.
 	 */
 	cmpb	$0x70, %ch
 	je	keyboard_shift_make
@@ -1221,6 +1231,11 @@ keyboard_buffer_make:
 
 	movb	%ch, %ah
 	xorb	%al, %al
+	/*
+	 * AH = scan code, DL = current Shift state.  The shared translator
+	 * returns the JIS ASCII byte in AL (zero for keys without a
+	 * character).
+	 */
 	movb	KB_SHIFT, %dl
 	call	keyboard_ascii_translate
 keyboard_shift_ascii_done:
@@ -1441,13 +1456,19 @@ int18_shift_key_peek:
 
 /*
  * AH=09h creates the BIOS key-data pair from AL=scan code and BL=shift
- * state without touching the queue.  The table is deliberately the same
- * conservative common-key subset used by the IRQ path.
+ * state without touching the queue.  It uses the same JIS ascii/shift
+ * tables as the IRQ path so callers get identical characters, and the
+ * CTRL conversion below matches the queue path as well.
  */
 int18_make_key_data:
 	pushw	%bx
 	pushw	%si
 	pushw	%dx
+	/*
+	 * Move the caller's inputs to the translator's: AH = scan code
+	 * (bit 7 stripped, as the previous implementation did) and DL =
+	 * shift state.
+	 */
 	movb	%bl, %dl
 	movb	%al, %ah
 	andb	$0x7f, %ah
@@ -1484,6 +1505,10 @@ int18_mode_set:
 	andb	$0x7f, %al
 	andb	$0x80, CRT_MODE
 	orb	%al, CRT_MODE
+	/*
+	 * A text mode change reprograms the GDC; restore the 24+1 split so
+	 * the FEP status row keeps working.
+	 */
 	call	text_areas_init
 	jmp	int18_return
 
@@ -1518,19 +1543,16 @@ int18_text_stop:
  */
 int18_text_area:
 	pushw	%ax
-	pushw	%bx
 	pushw	%cx
 	pushw	%dx
 
 	movw	%dx, %ax
 	shrw	$1, %ax
 	movw	%ax, 0x0548
-	movw	$0x0c00, %cx		/* 24 text lines at 8 raster lines */
-	movw	$0x0080, %bx		/* one status line at 8 raster lines */
+	movw	$0x0c80, %cx		/* 200 << 4 */
 	testb	$0x80, CRT_MODE
 	jz	1f
-	movw	$0x1800, %cx		/* 24 text lines at 16 raster lines */
-	movw	$0x0100, %bx		/* one status line at 16 raster lines */
+	movw	$0x1900, %cx		/* 400 << 4 */
 1:
 	movw	%cx, 0x054a
 
@@ -1545,29 +1567,14 @@ int18_text_area:
 	outb	%al, $GDC_TEXT_PARAM
 	movb	%ch, %al
 	outb	%al, $GDC_TEXT_PARAM
-	/*
-	 * Partition 1 is the 25th line: the FEP status line lives on the
-	 * second text page at 1F00h, matching real firmware.  Keeping it in
-	 * a separate partition lets the FEP update its mode indicator there
-	 * without disturbing the application's 24-line area.
-	 */
-	movb	$0x80, %al
-	outb	%al, $GDC_TEXT_PARAM
-	movb	$0x0f, %al
-	outb	%al, $GDC_TEXT_PARAM
-	movb	%bl, %al
-	outb	%al, $GDC_TEXT_PARAM
-	movb	%bh, %al
-	outb	%al, $GDC_TEXT_PARAM
 	xorb	%al, %al
-	movw	$8, %cx
+	movw	$12, %cx
 2:
 	outb	%al, $GDC_TEXT_PARAM
 	loop	2b
 
 	popw	%dx
 	popw	%cx
-	popw	%bx
 	popw	%ax
 	jmp	int18_return
 
@@ -3893,8 +3900,11 @@ ascii_table:
 ascii_table_end:
 
 	/*
-	 * Shifted counterpart of ascii_table (original PC-9801/9821 JIS
-	 * layout: Shift+^ is '`', Shift+@ is '~', and Shift+0 stays '0').
+	 * Shifted counterpart of ascii_table, following the original
+	 * PC-9801/9821 JIS key legends rather than a US layout: Shift+0
+	 * stays '0', Shift+- is '=', Shift+^ is '`', Shift+@ is '~' and
+	 * Shift+\ is '|'.  Both the IRQ queue path and INT 18h AH=09h use
+	 * this table so DOS sees the same character either way.
 	 */
 shift_table:
 	.byte	0x1b
@@ -3926,9 +3936,13 @@ keyboard_ascii_translate:
 	ret
 
 /*
- * Encode Ctrl+XFER (scan code 35h with CTRL) as B500h, matching real NEC BIOS
- * so Japanese FEP drivers (e.g. NECAI) can toggle Japanese input mode.
- * Placed after fixed-address tables like pegc_probe to avoid .org overflow.
+ * Encode Ctrl+XFER (scan code 35h with CTRL) as B500h, matching real NEC
+ * firmware.  The key-data word becomes AH=B5h/AL=00h; Japanese FEP drivers
+ * such as NECAI watch for it and toggle the Japanese input mode.  It must
+ * be applied before the word is queued, and only when CTRL is actually in
+ * the shift byte, so plain XFER keeps its normal conversion meaning.
+ * Placed after the fixed-address tables and pegc_probe to avoid .org
+ * overflow.
  */
 keyboard_ctrl_xfer:
 	testb	$0x10, KB_SHIFT
@@ -3945,6 +3959,17 @@ keyboard_ctrl_xfer:
  * 1F00h (the last row of the second text page).  Japanese FEPs such as
  * NECAI write their mode indicator there, so displaying it requires this
  * split; a single 25-row partition would hide the second page.
+ *
+ * Each SCROLL descriptor is the start address in GDC word units followed by
+ * the row count in raster lines shifted left by four.  A 16-line text row
+ * therefore contributes 10h per row in 31-kHz/400-line mode and 08h per row
+ * in the legacy 200-line mode.  Partition 1 starts at word 0F80h (byte
+ * 1F00h) and covers one row.  Partitions 2 and 3 are cleared, matching the
+ * firmware's "no stale split-screen areas" rule.
+ *
+ * Called from POST and from INT 18h AH=0Ah (text mode set).  INT 18h AH=0Eh
+ * keeps its single-area behaviour for callers such as the Windows 2000
+ * loader, which deliberately replaces the whole display area.
  */
 text_areas_init:
 	pushw	%ax
