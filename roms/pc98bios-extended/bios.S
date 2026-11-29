@@ -1217,7 +1217,11 @@ keyboard_irq:
 	jnz	keyboard_break
 	orb	%ah, KB_KEY_STATE(%bx)
 
-	/* Update the shift-state byte exposed by AH=02h. */
+	/*
+	 * Update the shift-state byte exposed by AH=02h.  Real PC-98 firmware
+	 * does not queue modifier-only presses (SHIFT, CAPS, KANA, GRPH, CTRL)
+	 * into KB_BUF.
+	 */
 	cmpb	$0x70, %ch
 	je	keyboard_shift_make
 	cmpb	$0x7d, %ch
@@ -1227,9 +1231,10 @@ keyboard_irq:
 	cmpb	$0x75, %ch
 	jae	keyboard_buffer_make
 	orb	%ah, KB_SHIFT
-	jmp	keyboard_buffer_make
+	jmp	keyboard_done
 keyboard_shift_make:
 	orb	$0x01, KB_SHIFT
+	jmp	keyboard_done
 
 keyboard_buffer_make:
 	cmpb	$16, KB_COUNT
@@ -1242,16 +1247,14 @@ keyboard_buffer_make:
 	movzbl	%ah, %ebx
 	movb	%cs:(ascii_table - FD80_FILE_BASE)(%bx), %al
 1:
-	/* Apply the Shift state while the make code is handled.  AH=09h already
-	 * performs this conversion, but the normal IRQ queue path historically
-	 * omitted it and therefore returned Shift+A as lowercase 'a'. */
+	/* Apply the Shift state using the JIS shifted table so both letters
+	 * and shifted symbols (=, ~, |, !, etc.) are translated. */
 	testb	$0x01, KB_SHIFT
 	jz	keyboard_shift_ascii_done
-	cmpb	$'a', %al
-	jb	keyboard_shift_ascii_done
-	cmpb	$'z', %al
-	ja	keyboard_shift_ascii_done
-	subb	$('a' - 'A'), %al
+	cmpb	$(ascii_table_end - ascii_table), %ah
+	jae	keyboard_shift_ascii_done
+	movzbl	%ah, %ebx
+	movb	%cs:(shift_table - FD80_FILE_BASE)(%bx), %al
 keyboard_shift_ascii_done:
 	/*
 	 * The direct key-state byte uses bit 4 for CTRL (scan code 74h).
@@ -1273,6 +1276,7 @@ keyboard_shift_ascii_done:
 keyboard_control_ascii:
 	andb	$0x1f, %al
 2:
+	call	keyboard_ctrl_xfer
 	movw	KB_TAIL, %bx
 	movw	%ax, (%bx)
 	addw	$2, %bx
@@ -1493,11 +1497,7 @@ int18_make_key_data:
 	/* Either PC-98 SHIFT key is represented by bit zero in this BIOS. */
 	testb	$0x01, %dl
 	jz	1f
-	cmpb	$'a', %al
-	jb	1f
-	cmpb	$'z', %al
-	ja	1f
-	subb	$('a' - 'A'), %al
+	movb	%cs:(shift_table - FD80_FILE_BASE)(%si), %al
 1:
 	/* CTRL is bit four, matching the direct state maintained by IRQ1. */
 	testb	$0x10, %dl
@@ -3943,6 +3943,34 @@ ascii_table:
 	.ascii	"zxcvbnm,./"
 	.byte	0x00, 0x20
 ascii_table_end:
+
+	/*
+	 * Shifted counterpart of ascii_table (original PC-9801/9821 JIS
+	 * layout: Shift+^ is '`', Shift+@ is '~', and Shift+0 stays '0').
+	 */
+shift_table:
+	.byte	0x1b
+	.byte	'!', '"', '#', '$', '%', '&', '\'', '(', ')', '0', '=', '`'
+	.byte	'|', 0x08, 0x09
+	.ascii	"QWERTYUIOP~{"
+	.byte	0x0d
+	.ascii	"ASDFGHJKL+*}"
+	.ascii	"ZXCVBNM<>?"
+	.byte	'_', 0x20
+
+/*
+ * Encode Ctrl+XFER (scan code 35h with CTRL) as B500h, matching real NEC BIOS
+ * so Japanese FEP drivers (e.g. NECAI) can toggle Japanese input mode.
+ * Placed after fixed-address tables like pegc_probe to avoid .org overflow.
+ */
+keyboard_ctrl_xfer:
+	testb	$0x10, KB_SHIFT
+	jz	1f
+	cmpb	$0x35, %ah		/* Ctrl+XFER -> B500h */
+	jne	1f
+	movw	$0xb500, %ax
+1:
+	ret
 
 /*
  * Program the text GDC display partitions: the first 24 rows come from the
