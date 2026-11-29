@@ -190,6 +190,15 @@ scan code 35h before applying the character table.  The default remains
 ``kbd-layout=jp``, which keeps the PC-98 JIS positions (``=`` is
 ``Shift+-`` and ``Shift+2`` is ``"``).
 
+Japanese FEPs such as NECAI draw their input-mode indicator on the last text
+row, which hardware keeps in the second text page at ``1F00h``.  The
+compatibility BIOS splits the text display into a 24-row main partition and a
+one-row status partition at that address, both at POST and on every text mode
+change, so the indicator is visible while applications keep a 24-row work
+area.  When nothing has written the status row yet, QEMU falls back to the
+first page's last row, which keeps the command processor's key indicators
+(``C1``, ``INS``, ``REP`` and so on) visible while the FEP is off.
+
 Disks
 -----
 

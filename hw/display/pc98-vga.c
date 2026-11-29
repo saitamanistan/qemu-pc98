@@ -1317,7 +1317,8 @@ static uint32_t gdc_data_read(void *opaque, uint32_t addr)
 
 /* display */
 
-static uint32_t *gdc_get_address(GDCState *s, int ofs, uint32_t mask)
+static uint32_t *gdc_get_address(GDCState *s, int ofs, uint32_t mask,
+                                 int rowheight)
 {
     if (s->dirty & GDC_DIRTY_SCROLL) {
         int x, y, ytop = 0, i;
@@ -1331,6 +1332,15 @@ static uint32_t *gdc_get_address(GDCState *s, int ofs, uint32_t mask)
             ra |= s->ra[4 * i + 3] << 24;
             sad = (ra << 1) & mask;
             len = (ra >> 20) & 0x3ff;
+            if (ofs == 2 && rowheight > 0) {
+                /*
+                 * The text GDC stores the partition length in raster lines,
+                 * while the address table is indexed by character rows.
+                 * Convert with the current row height; the graphics GDC
+                 * keeps raster lines.
+                 */
+                len /= rowheight;
+            }
 
             for (y = ytop; y < (ytop + len) && y < 480; y++) {
                 for (x = 0; x < 80; x++) {
@@ -4247,6 +4257,18 @@ static void update_palette(VGAState *s)
     }
 }
 
+static bool text_status_line_blank(VGAState *s)
+{
+    int i;
+
+    for (i = 0; i < 80; i++) {
+        if (*(uint16_t *)(s->tvram + 0x1f00 + i * 2)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void render_chr_screen(VGAState *s)
 {
     int pl, bl, cl;
@@ -4270,7 +4292,29 @@ static void render_chr_screen(VGAState *s)
     }
     sdr = s->sdr + 1;
 
-    addr = gdc_get_address(&s->gdc_chr, 2, 0x1fff);
+    addr = gdc_get_address(&s->gdc_chr, 2, 0x1fff, bl);
+
+    /*
+     * The compatibility BIOS puts the 25th row in its own partition at
+     * 1F00h (second text page, last row).  FEPs such as NECAI write their
+     * mode indicator there; when it is still empty, keep showing the
+     * command processor's key indicators from the main page's last row.
+     */
+    {
+        uint32_t ra = s->gdc_chr.ra[4] | ((uint32_t)s->gdc_chr.ra[5] << 8) |
+                      ((uint32_t)s->gdc_chr.ra[6] << 16) |
+                      ((uint32_t)s->gdc_chr.ra[7] << 24);
+        uint32_t sad = (ra << 1) & 0x1fff;
+        uint32_t len = (ra >> 20) & 0x3ff;
+
+        if (sad == 0x1f00 && len) {
+            uint32_t base = text_status_line_blank(s) ? 0x0f00 : 0x1f00;
+
+            for (x = 0; x < 80; x++) {
+                s->gdc_chr.address[24][x] = base + x * 2;
+            }
+        }
+    }
     addr2 = addr + 160 * (sur + sdr);
     gdc_get_cursor_address(&s->gdc_chr, 0x1fff,
                            &cursor_addr, &cursor_top, &cursor_bottom);
@@ -4439,7 +4483,7 @@ static void render_gfx_screen(VGAState *s)
         return;
     }
 
-    addr = gdc_get_address(&s->gdc_gfx, 1, 0x7fff);
+    addr = gdc_get_address(&s->gdc_gfx, 1, 0x7fff, 0);
     if (s->bank_disp == DIRTY_VRAM0) {
         dest = s->vram0_buffer;
     } else {

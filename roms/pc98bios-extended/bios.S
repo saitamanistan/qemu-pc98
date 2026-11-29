@@ -601,6 +601,7 @@ crt_init:
 	 */
 	movb	$0x0d, %al		/* START */
 	outb	%al, $GDC_TEXT_CMD
+	call	text_areas_init
 	popw	%ax
 	ret
 
@@ -1484,6 +1485,7 @@ int18_mode_set:
 	andb	$0x7f, %al
 	andb	$0x80, CRT_MODE
 	orb	%al, CRT_MODE
+	call	text_areas_init
 	jmp	int18_return
 
 int18_mode_get:
@@ -1517,16 +1519,19 @@ int18_text_stop:
  */
 int18_text_area:
 	pushw	%ax
+	pushw	%bx
 	pushw	%cx
 	pushw	%dx
 
 	movw	%dx, %ax
 	shrw	$1, %ax
 	movw	%ax, 0x0548
-	movw	$0x0c80, %cx		/* 200 << 4 */
+	movw	$0x0c00, %cx		/* 24 text lines at 8 raster lines */
+	movw	$0x0080, %bx		/* one status line at 8 raster lines */
 	testb	$0x80, CRT_MODE
 	jz	1f
-	movw	$0x1900, %cx		/* 400 << 4 */
+	movw	$0x1800, %cx		/* 24 text lines at 16 raster lines */
+	movw	$0x0100, %bx		/* one status line at 16 raster lines */
 1:
 	movw	%cx, 0x054a
 
@@ -1541,14 +1546,29 @@ int18_text_area:
 	outb	%al, $GDC_TEXT_PARAM
 	movb	%ch, %al
 	outb	%al, $GDC_TEXT_PARAM
+	/*
+	 * Partition 1 is the 25th line: the FEP status line lives on the
+	 * second text page at 1F00h, matching real firmware.  Keeping it in
+	 * a separate partition lets the FEP update its mode indicator there
+	 * without disturbing the application's 24-line area.
+	 */
+	movb	$0x80, %al
+	outb	%al, $GDC_TEXT_PARAM
+	movb	$0x0f, %al
+	outb	%al, $GDC_TEXT_PARAM
+	movb	%bl, %al
+	outb	%al, $GDC_TEXT_PARAM
+	movb	%bh, %al
+	outb	%al, $GDC_TEXT_PARAM
 	xorb	%al, %al
-	movw	$12, %cx
+	movw	$8, %cx
 2:
 	outb	%al, $GDC_TEXT_PARAM
 	loop	2b
 
 	popw	%dx
 	popw	%cx
+	popw	%bx
 	popw	%ax
 	jmp	int18_return
 
@@ -3950,6 +3970,58 @@ keyboard_ctrl_xfer:
 	jne	1f
 	movw	$0xb500, %ax
 1:
+	ret
+
+/*
+ * Program the text GDC display partitions: the first 24 rows come from the
+ * main text page and the 25th row is a separate status-line partition at
+ * 1F00h (the last row of the second text page).  Japanese FEPs such as
+ * NECAI write their mode indicator there, so displaying it requires this
+ * split; a single 25-row partition would hide the second page.
+ */
+text_areas_init:
+	pushw	%ax
+	pushw	%bx
+	pushw	%cx
+	pushw	%dx
+	movw	$0x0c00, %cx		/* 24 rows at 8 raster lines */
+	movw	$0x0080, %bx		/* one status row at 8 raster lines */
+	testb	$0x80, CRT_MODE
+	jz	1f
+	movw	$0x1800, %cx		/* 24 rows at 16 raster lines */
+	movw	$0x0100, %bx		/* one status row at 16 raster lines */
+1:
+	movw	%cx, 0x054a
+
+	movb	$0x70, %al		/* SCROLL */
+	outb	%al, $GDC_TEXT_CMD
+	xorw	%dx, %dx		/* partition 0 starts at 0000h */
+	movb	%dl, %al
+	outb	%al, $GDC_TEXT_PARAM
+	movb	%dh, %al
+	outb	%al, $GDC_TEXT_PARAM
+	movb	%cl, %al
+	outb	%al, $GDC_TEXT_PARAM
+	movb	%ch, %al
+	outb	%al, $GDC_TEXT_PARAM
+	movb	$0x80, %al		/* partition 1: 1F00h (word 0F80h) */
+	outb	%al, $GDC_TEXT_PARAM
+	movb	$0x0f, %al
+	outb	%al, $GDC_TEXT_PARAM
+	movb	%bl, %al
+	outb	%al, $GDC_TEXT_PARAM
+	movb	%bh, %al
+	outb	%al, $GDC_TEXT_PARAM
+	xorb	%al, %al
+	movw	$8, %cx
+2:
+	outb	%al, $GDC_TEXT_PARAM
+	loop	2b
+
+	popw	%dx
+	popw	%cx
+	popw	%bx
+	popw	%ax
 	ret
 
 /*
