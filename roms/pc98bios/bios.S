@@ -1196,6 +1196,12 @@ keyboard_irq:
 	pushw	%ax
 	pushw	%bx
 	pushw	%cx
+	/*
+	 * The ASCII translation below needs DL for the Shift state.  DOS keeps
+	 * live values in DX across IRQ1, so preserve it here; otherwise the
+	 * first Shift-modified key corrupts the interrupted program and input
+	 * stops.
+	 */
 	pushw	%dx
 	pushw	%ds
 	xorw	%ax, %ax
@@ -1220,9 +1226,12 @@ keyboard_irq:
 	orb	%ah, KB_KEY_STATE(%bx)
 
 	/*
-	 * Update the shift-state byte exposed by AH=02h.  Real PC-98 firmware
-	 * does not queue modifier-only presses (SHIFT, CAPS, KANA, GRPH, CTRL)
-	 * into KB_BUF.
+	 * Update the shift-state byte exposed by INT 18h AH=02h.  The
+	 * modifier make codes 70h (SHIFT), 71h (GRPH), 72h (KANA), 73h
+	 * (CAPS) and 74h (CTRL) only set their bit; real PC-98 firmware does
+	 * not also queue them as key data, so software that drains KB_BUF
+	 * never sees a bare modifier.  Right-hand SHIFT is reported as 7Dh
+	 * or 7Eh and sets the same bit.
 	 */
 	cmpb	$0x70, %ch
 	je	keyboard_shift_make
@@ -1244,6 +1253,11 @@ keyboard_buffer_make:
 
 	movb	%ch, %ah
 	xorb	%al, %al
+	/*
+	 * AH = scan code, DL = current Shift state.  The shared translator
+	 * returns the JIS ASCII byte in AL (zero for keys without a
+	 * character).
+	 */
 	movb	KB_SHIFT, %dl
 	call	keyboard_ascii_translate
 keyboard_shift_ascii_done:
@@ -1468,13 +1482,19 @@ int18_shift_key_peek:
 
 /*
  * AH=09h creates the BIOS key-data pair from AL=scan code and BL=shift
- * state without touching the queue.  The table is deliberately the same
- * conservative common-key subset used by the IRQ path.
+ * state without touching the queue.  It uses the same JIS ascii/shift
+ * tables as the IRQ path so callers get identical characters, and the
+ * CTRL conversion below matches the queue path as well.
  */
 int18_make_key_data:
 	pushw	%bx
 	pushw	%si
 	pushw	%dx
+	/*
+	 * Move the caller's inputs to the translator's: AH = scan code
+	 * (bit 7 stripped, as the previous implementation did) and DL =
+	 * shift state.
+	 */
 	movb	%bl, %dl
 	movb	%al, %ah
 	andb	$0x7f, %ah
@@ -3943,8 +3963,11 @@ ascii_table:
 ascii_table_end:
 
 	/*
-	 * Shifted counterpart of ascii_table (original PC-9801/9821 JIS
-	 * layout: Shift+^ is '`', Shift+@ is '~', and Shift+0 stays '0').
+	 * Shifted counterpart of ascii_table, following the original
+	 * PC-9801/9821 JIS key legends rather than a US layout: Shift+0
+	 * stays '0', Shift+- is '=', Shift+^ is '`', Shift+@ is '~' and
+	 * Shift+\ is '|'.  Both the IRQ queue path and INT 18h AH=09h use
+	 * this table so DOS sees the same character either way.
 	 */
 shift_table:
 	.byte	0x1b
@@ -3976,9 +3999,13 @@ keyboard_ascii_translate:
 	ret
 
 /*
- * Encode Ctrl+XFER (scan code 35h with CTRL) as B500h, matching real NEC BIOS
- * so Japanese FEP drivers (e.g. NECAI) can toggle Japanese input mode.
- * Placed after fixed-address tables like pegc_probe to avoid .org overflow.
+ * Encode Ctrl+XFER (scan code 35h with CTRL) as B500h, matching real NEC
+ * firmware.  The key-data word becomes AH=B5h/AL=00h; Japanese FEP drivers
+ * such as NECAI watch for it and toggle the Japanese input mode.  It must
+ * be applied before the word is queued, and only when CTRL is actually in
+ * the shift byte, so plain XFER keeps its normal conversion meaning.
+ * Placed after the fixed-address tables and pegc_probe to avoid .org
+ * overflow.
  */
 keyboard_ctrl_xfer:
 	testb	$0x10, KB_SHIFT

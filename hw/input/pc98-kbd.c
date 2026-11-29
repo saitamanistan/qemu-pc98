@@ -262,28 +262,55 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
         return;
     }
 
+    /*
+     * Shift is tracked here rather than simply forwarding the make/break
+     * code: character mapping may need to borrow a shifted PC-98 key for an
+     * unshifted host character (US "=") or suppress Shift for a character
+     * that is unshifted on PC-98 (US "@").  host_shift is what the user is
+     * holding; guest_shift is what the firmware has been told.  They differ
+     * only between a synthesised transition and the matching restore.
+     */
     if (!(set1 & 0xff00) && (set1 == 0x2a || set1 == 0x36)) {
-        /* left/right Shift: keep the synthetic shift state in step */
         s->host_shift = evt->key.down;
         kbd_set_guest_shift(s, s->host_shift);
         s->pending_valid = false;
         return;
     }
+
+    /*
+     * Remember Ctrl for the Ctrl+XFER exception below.  The Ctrl key itself
+     * still goes through the normal physical path, so the firmware sees the
+     * usual 74h make/break and keeps its shift-state bit correct.
+     */
     if ((!(set1 & 0xff00) && set1 == 0x1d) ||
         ((set1 & 0xff00) == 0xe000 && (set1 & 0x7f) == 0x1d)) {
         s->ctrl_down = evt->key.down;
     }
     if (evt->key.down) {
         /*
-         * Ctrl combinations follow the physical key positions: Ctrl+XFER
-         * (the top-left key) must reach the firmware as scan code 35h, and
-         * Ctrl+letter shortcuts should not depend on the host layout.
+         * Ctrl+letter shortcuts follow the character the host layout
+         * produced, so AZERTY/QWERTZ users get the letter their caps show.
+         * The one exception is the top-left key when Ctrl is held: PC-98
+         * firmware defines Ctrl+XFER (scan code 35h) there and FEPs use it
+         * to toggle Japanese input, so that key always uses the physical
+         * mapping instead of its host character.
          */
-        if (s->pending_valid && !s->ctrl_down) {
+        bool use_pending = s->pending_valid;
+
+        if (s->ctrl_down && !(set1 & 0xff00) && (set1 & 0x7f) == 0x29) {
+            use_pending = false;
+        }
+        if (use_pending) {
             uint8_t code = s->pending_code;
             bool need = s->pending_shift;
 
             s->pending_valid = false;
+            /*
+             * Make the firmware's shift state match the PC-98 key we are
+             * about to send, then send that key.  Remember which code was
+             * used so the release can send the matching break even when the
+             * shifted and unshifted forms live on different PC-98 keys.
+             */
             kbd_set_guest_shift(s, need);
             kbd_enqueue(s, code);
             if (!(set1 & 0xff00)) {
@@ -297,6 +324,11 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
             uint8_t code = s->sent_code[set1 & 0x7f];
 
             if (code) {
+                /*
+                 * Release the key that the character mapping actually sent,
+                 * then restore the shift state the user is still holding so
+                 * the next key starts from the real state.
+                 */
                 kbd_enqueue(s, code | 0x80);
                 s->sent_code[set1 & 0x7f] = 0;
                 kbd_set_guest_shift(s, s->host_shift);
@@ -375,6 +407,15 @@ static const uint8_t jis_shift[0x35] = {
  * Shift make/break only when the required level differs from the host's.
  * This adapts to any host layout whose characters exist in JIS; anything
  * else keeps the physical-key fallback.
+ *
+ * Only frontends that supply keysyms (SDL, GTK, ...) take this path; VNC,
+ * curses and HMP sendkey keep the original physical mapping.  Guests that
+ * read raw scan codes see the PC-98 key that produces the character rather
+ * than the host key position, which is what text input needs but means
+ * punctuation can land on a different scan code than the host legend.
+ *
+ * The tables below are a copy of the firmware's JIS tables; keep them in
+ * sync with roms/pc98bios/bios.S if the firmware tables ever change.
  */
 static unsigned int pc98_kbd_keycode_from_keysym(DeviceState *dev,
                                                   uint32_t keysym,
