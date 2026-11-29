@@ -196,9 +196,12 @@ row, which hardware keeps in the second text page at ``1F00h``.  The
 compatibility BIOS splits the text display into a 24-row main partition and a
 one-row status partition at that address, both at POST and on every text mode
 change, so the indicator is visible while applications keep a 24-row work
-area.  When nothing has written the status row yet, QEMU falls back to the
-first page's last row, which keeps the command processor's key indicators
-(``C1``, ``INS``, ``REP`` and so on) visible while the FEP is off.
+area.  NECAI leaves its resident label (``R全かな @``) at the left of the
+status row after the FEP is switched off and clears only the mode indicators
+to the right.  QEMU therefore treats a row with no content beyond that label
+as inactive and falls back to the first page's last row, which keeps the
+command processor's key indicators (``C1``, ``INS``, ``REP`` and so on)
+visible while the FEP is off.
 
 Disks
 -----

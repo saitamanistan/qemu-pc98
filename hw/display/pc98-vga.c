@@ -4260,16 +4260,31 @@ static void update_palette(VGAState *s)
     }
 }
 
-static bool text_status_line_blank(VGAState *s)
+/*
+ * NECAI writes a ten-cell resident label ("R" followed by three wide
+ * characters and "@") at the left of the 25th row and appends the mode
+ * indicators to the right.  Switching the FEP off clears only the
+ * indicators and leaves the label behind, so a row with nothing after the
+ * label is a stale status line, not an active one.
+ *
+ * Treat a row with content beyond the label as active, which keeps the
+ * command processor's key indicators from page 0 visible while the FEP
+ * is off.  FEPs that fill the whole row are unaffected; the trade-off is
+ * that a status line confined to the first ten cells would also be
+ * treated as stale.
+ */
+static bool text_status_line_has_payload(VGAState *s)
 {
     int i;
 
-    for (i = 0; i < 80; i++) {
-        if (*(uint16_t *)(s->tvram + 0x1f00 + i * 2)) {
-            return false;
+    for (i = 10; i < 80; i++) {
+        uint16_t cell = *(uint16_t *)(s->tvram + 0x1f00 + i * 2);
+
+        if (cell != 0x0000 && cell != 0x0020) {
+            return true;
         }
     }
-    return true;
+    return false;
 }
 
 static void render_chr_screen(VGAState *s)
@@ -4300,8 +4315,10 @@ static void render_chr_screen(VGAState *s)
     /*
      * The compatibility BIOS puts the 25th row in its own partition at
      * 1F00h (second text page, last row).  FEPs such as NECAI write their
-     * mode indicator there; when it is still empty, keep showing the
-     * command processor's key indicators from the main page's last row.
+     * mode indicator there; when it has no mode indicators (including the
+     * stale label NECAI leaves after switching the FEP off), keep showing
+     * the command processor's key indicators from the main page's last
+     * row.
      *
      * Only partition 1 is touched, and only when it starts at 1F00h, so
      * guests that use other display-area layouts are unaffected.  The
@@ -4316,7 +4333,7 @@ static void render_chr_screen(VGAState *s)
         uint32_t len = (ra >> 20) & 0x3ff;
 
         if (sad == 0x1f00 && len) {
-            uint32_t base = text_status_line_blank(s) ? 0x0f00 : 0x1f00;
+            uint32_t base = text_status_line_has_payload(s) ? 0x1f00 : 0x0f00;
 
             for (x = 0; x < 80; x++) {
                 s->gdc_chr.address[24][x] = base + x * 2;
