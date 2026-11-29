@@ -147,6 +147,34 @@ is removed and the full 15--16 MiB range becomes ordinary RAM.  With
 the same VRAM is also visible through the 32-bit hardware alias at
 ``0xfff00000`` through ``0xfff7ffff``.
 
+Keyboard
+--------
+
+The keyboard is a PC-98 8251-style serial keyboard, so the guest sees PC-98
+scan codes and the BIOS key-data format rather than AT or USB codes.  On a
+Japanese 106/109-key host keyboard the Japanese-specific keys are translated
+to their PC-98 counterparts:
+
+* Henkan (変換): AT set-1 ``0x79`` to XFER (``0x35``).
+* Muhenkan (無変換): AT set-1 ``0x7b`` to NFER (``0x51``).
+* Hankaku/Zenkaku (半角/全角): AT set-1 ``0x29``, or ``0x76`` on hosts that
+  report the Linux ``KEY_ZENKAKUHANKAKU`` code, to XFER (``0x35``).
+* Katakana/Hiragana (カタカナ/ひらがな): AT set-1 ``0x70`` to KANA (``0x72``).
+
+The compatibility BIOS follows the original PC-98 firmware behaviour for
+these keys.  Modifier-only make codes (SHIFT, GRPH, KANA, CAPS, CTRL) update
+the shift-state byte but are not queued into the keyboard buffer, Shift is
+resolved through the JIS shifted table (``Shift+^`` yields a backquote,
+``Shift+@`` yields a tilde and ``Shift+0`` stays ``0``), and ``Ctrl+XFER`` is
+encoded as ``0xB500`` so Japanese FEP drivers such as NECAI toggle the input
+mode with Ctrl+Henkan or Ctrl+Hankaku/Zenkaku.  In NECAI the Kana key acts as
+the usual kana/alphanumeric toggle.
+
+On Windows a Japanese IME normally consumes Hankaku/Zenkaku before QEMU sees
+it, so either disable the IME or use Ctrl+Henkan.  The HMP ``sendkey``
+command has no ``zenkakuhankaku`` key name; ``grave_accent`` (AT set-1
+``0x29``) selects the same key and ``katakanahiragana`` selects the Kana key.
+
 Disks
 -----
 
