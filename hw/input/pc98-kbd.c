@@ -282,9 +282,17 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
      * Remember Ctrl for the Ctrl+XFER exception below.  The Ctrl key itself
      * still goes through the normal physical path, so the firmware sees the
      * usual 74h make/break and keeps its shift-state bit correct.
+     *
+     * Frontends such as SDL deliver repeated KEYDOWN events while a key is
+     * held.  Sending a break/make pair for each repeat makes NECAI redraw
+     * its status row repeatedly, which shows up as flicker, so ignore the
+     * repeats and keep the make from the first press until the real release.
      */
     if ((!(set1 & 0xff00) && set1 == 0x1d) ||
         ((set1 & 0xff00) == 0xe000 && (set1 & 0x7f) == 0x1d)) {
+        if (evt->key.down && s->ctrl_down) {
+            return;
+        }
         s->ctrl_down = evt->key.down;
     }
     if (evt->key.down) {
