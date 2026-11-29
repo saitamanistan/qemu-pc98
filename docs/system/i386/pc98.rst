@@ -175,6 +175,21 @@ it, so either disable the IME or use Ctrl+Henkan.  The HMP ``sendkey``
 command has no ``zenkakuhankaku`` key name; ``grave_accent`` (AT set-1
 ``0x29``) selects the same key and ``katakanahiragana`` selects the Kana key.
 
+Host keyboards that are physically US-layout do not have the PC-98 JIS key
+positions.  Select the US character tables with ``-M pc9821,kbd-layout=us``
+(the option is also accepted on ``pc9801``)::
+
+   qemu-system-i386 -M pc9821,kbd-layout=us -L <romdir> \
+       -drive if=ide,format=raw,file=hdd.raw
+
+With ``kbd-layout=us`` the unshifted and shifted characters follow the US
+key caps (``=`` and ``+`` are on their own key, ``Shift+2`` is ``@``, and so
+on).  The ``Hankaku/Zenkaku`` position then produces a backquote and tilde,
+and Ctrl plus that key still sends ``Ctrl+XFER`` because the BIOS recognises
+scan code 35h before applying the character table.  The default remains
+``kbd-layout=jp``, which keeps the PC-98 JIS positions (``=`` is
+``Shift+-`` and ``Shift+2`` is ``"``).
+
 Disks
 -----
 
