@@ -132,6 +132,7 @@ struct Pc98KbdState {
     uint8_t key_down[128];
     bool host_shift;
     bool guest_shift;
+    bool ctrl_down;
     bool pending_valid;
     bool pending_shift;
     uint8_t pending_code;
@@ -268,8 +269,17 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
         s->pending_valid = false;
         return;
     }
+    if ((!(set1 & 0xff00) && set1 == 0x1d) ||
+        ((set1 & 0xff00) == 0xe000 && (set1 & 0x7f) == 0x1d)) {
+        s->ctrl_down = evt->key.down;
+    }
     if (evt->key.down) {
-        if (s->pending_valid) {
+        /*
+         * Ctrl combinations follow the physical key positions: Ctrl+XFER
+         * (the top-left key) must reach the firmware as scan code 35h, and
+         * Ctrl+letter shortcuts should not depend on the host layout.
+         */
+        if (s->pending_valid && !s->ctrl_down) {
             uint8_t code = s->pending_code;
             bool need = s->pending_shift;
 
@@ -533,6 +543,7 @@ static void pc98_kbd_reset(DeviceState *dev)
     memset(s->key_down, 0, sizeof(s->key_down));
     s->host_shift = false;
     s->guest_shift = false;
+    s->ctrl_down = false;
     s->pending_valid = false;
     memset(s->sent_code, 0, sizeof(s->sent_code));
 
@@ -575,6 +586,7 @@ static const VMStateDescription vmstate_pc98_kbd = {
         VMSTATE_UINT8_ARRAY(key_down, Pc98KbdState, 128),
         VMSTATE_BOOL(host_shift, Pc98KbdState),
         VMSTATE_BOOL(guest_shift, Pc98KbdState),
+        VMSTATE_BOOL(ctrl_down, Pc98KbdState),
         VMSTATE_BOOL(pending_valid, Pc98KbdState),
         VMSTATE_BOOL(pending_shift, Pc98KbdState),
         VMSTATE_UINT8(pending_code, Pc98KbdState),
