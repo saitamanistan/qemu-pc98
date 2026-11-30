@@ -1222,6 +1222,39 @@ static void test_pc98_fdc_d88_mixed_dma_read(void)
     g_assert_cmpint(g_remove(image), ==, 0);
 }
 
+/* A seek on a drive with no medium completes with ST0 Not Ready */
+static void test_pc98_fdc_seek_not_ready(void)
+{
+    QTestState *qts;
+    uint8_t st0 = 0, pcn = 0;
+    int i;
+
+    qts = qtest_init("-machine pc9801 -nodefaults -display none");
+    qtest_outb(qts, PC98_FDC_CTRL,
+               PC98_FDC_CTRL_MOTOR | PC98_FDC_CTRL_NRESET);
+    qtest_outb(qts, PC98_FDC_FIFO, FDC_CMD_SEEK);
+    qtest_outb(qts, PC98_FDC_FIFO, 0x01); /* unit 1, head 0 */
+    qtest_outb(qts, PC98_FDC_FIFO, 4);
+
+    /* SENSE INTERRUPT reports 0x80 until the seek completes. */
+    for (i = 0; i < 100; i++) {
+        qtest_clock_step(qts, 10 * 1000 * 1000);
+        qtest_outb(qts, PC98_FDC_FIFO, FDC_CMD_SENSE_INT);
+        st0 = qtest_inb(qts, PC98_FDC_FIFO);
+        pcn = qtest_inb(qts, PC98_FDC_FIFO);
+        if (st0 != FDC_ST0_INVALID) {
+            break;
+        }
+    }
+    g_assert_cmphex(st0 & 0x40, ==, 0x40);    /* abnormal termination */
+    g_assert_cmphex(st0 & 0x20, ==, 0x20);    /* seek end */
+    g_assert_cmphex(st0 & 0x08, ==, 0x08);    /* Not Ready */
+    g_assert_cmphex(st0 & 0x03, ==, 0x01);    /* unit 1 */
+    g_assert_cmphex(pcn, ==, 0x00);             /* the head never moved */
+
+    qtest_quit(qts);
+}
+
 /* A data command on a drive with no medium reports Not Ready (ST0.NR) */
 static void test_pc98_fdc_no_media_not_ready(void)
 {
@@ -2500,6 +2533,8 @@ int main(int argc, char **argv)
                    test_pc98_fdc_d88_stream_fallback_read);
     qtest_add_func("/pc98/fdc/no-media-not-ready",
                    test_pc98_fdc_no_media_not_ready);
+    qtest_add_func("/pc98/fdc/seek-not-ready",
+                   test_pc98_fdc_seek_not_ready);
     qtest_add_func("/pc98/fdc/unit1-not-ready",
                    test_pc98_fdc_unit1_not_ready);
     qtest_add_func("/pc98/fdc/d88/deleted-sector",

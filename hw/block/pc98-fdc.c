@@ -2759,7 +2759,12 @@ static void fdctrl_handle_seek(FDCtrl *fdctrl, int direction)
         FDrive *drv = get_drv(fdctrl, unit);
 
         fdctrl_to_command_phase(fdctrl);
-        if (!drv || fdctrl->fifo[2] > drv->max_track) {
+        if (drv && !fdctrl->pc98_force_ready &&
+            (!drv->blk || !blk_is_inserted(drv->blk))) {
+            /* No medium: the seek cannot run, Not Ready like recalibrate. */
+            fdctrl->pc98_status0[unit] = FD_SR0_ABNTERM | FD_SR0_SEEK |
+                                         FD_SR0_NOTRDY | FD_SR0_INT;
+        } else if (!drv || fdctrl->fifo[2] > drv->max_track) {
             fdctrl->pc98_status0[unit] = FD_SR0_ABNTERM | FD_SR0_SEEK |
                                          FD_SR0_INT;
         } else {

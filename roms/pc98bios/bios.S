@@ -2456,6 +2456,10 @@ fdd_sense_interrupt:
 	call	fdd_fifo_read		/* ST0 */
 	jc	2f
 	movb	%al, %bl
+	testb	$0x08, %bl		/* Not Ready: let the caller answer 60h */
+	jz	fdd_sense_interrupt_nr_checked
+	movb	$1, FDD_XFER_NR
+fdd_sense_interrupt_nr_checked:
 	call	fdd_fifo_read		/* present cylinder */
 	jc	2f
 	testb	$0xc0, %bl
@@ -3891,7 +3895,8 @@ fdd_size_select:
 	ret
 
 fdd_read_impl:
-	movb	FDD_XFER_UNIT, %al
+	movb	-2(%bp), %al		/* the caller's public unit, every call */
+	movb	%al, FDD_XFER_UNIT
 	call	fdd_initialize
 	jc	fdd_int1b_not_ready
 
