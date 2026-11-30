@@ -106,6 +106,7 @@
 	.equ	FDD_XFER_SEEK,	0x05fb
 	.equ	FDD_XFER_MOVED,	0x05fc
 	.equ	FDD_XFER_ERR,	0x05fd
+	.equ	FDD_XFER_NR,	0x05fe
 	.equ	FDD_FRAME_SAVE,	0x9f00
 
 	.macro	set_vector number, handler
@@ -2598,6 +2599,7 @@ fdd_read_one:
 	loop	1b
 
 	/* Seven result bytes: remember ST0 and return the final N byte. */
+	/* (ST0 is in BL below; NR gets its own flag for the error tail.) */
 	call	fdd_fifo_read
 	jc	fdd_read_one_done
 	movb	%al, %bl
@@ -2608,6 +2610,10 @@ fdd_read_one:
 	loop	2b
 	call	fdd_fifo_read
 	jc	fdd_read_one_done
+	testb	$0x08, %bl		/* Not Ready is not an I/O error */
+	jz	fdd_read_one_nr_checked
+	movb	$1, FDD_XFER_NR
+fdd_read_one_nr_checked:
 	testb	$0xc0, %bl
 	jz	3f
 	stc
@@ -3905,6 +3911,7 @@ fdd_read_impl:
 
 	movb	$0, FDD_XFER_MOVED
 	movb	$0, FDD_XFER_ERR
+	movb	$0, FDD_XFER_NR
 
 	/*
 	 * PC-88 ports copy a whole track to 0x600 while their
@@ -4064,8 +4071,10 @@ fdd_read_impl:
 	movb	$0, FDD_XFER_MOVED
 9:
 	cmpb	$0, FDD_XFER_ERR
-	jne	fdd_int1b_io_error
-	jmp	fdd_int1b_success
+	je	fdd_int1b_success
+	cmpb	$0, FDD_XFER_NR
+	jne	fdd_int1b_not_ready
+	jmp	fdd_int1b_io_error
 
 
 fdd_write_impl:
