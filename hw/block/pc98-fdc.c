@@ -140,6 +140,9 @@ typedef struct FDrive {
     bool d88_stream;          /* current access slices the track as a
                                  uniform byte stream instead of following
                                  the recorded sector layout */
+    bool d88_deleted;         /* current sector has a deleted data mark */
+    uint8_t d88_err;          /* recorded FDC status (ST1 bits) of the
+                                 current sector, 0 = none */
 } FDrive;
 
 struct FDCtrl {
@@ -389,6 +392,8 @@ static void fd_init(FDrive *drv)
     drv->d88_idx = -1;
     drv->d88_rot = 0;
     drv->d88_stream = false;
+    drv->d88_deleted = false;
+    drv->d88_err = 0;
 }
 
 #define NUM_SIDES(drv) ((drv)->flags & FDISK_DBL_SIDES ? 2 : 1)
@@ -484,6 +489,7 @@ static int fd_d88_seek(FDrive *drv, uint8_t head, uint8_t track, uint8_t sect)
     int idx;
     D88SectorInfo info;
     bool recorded = false;
+    bool have_info = false;
 
     bytes = bdrv_d88_track_bytes(bs, tidx);
     bps = drv->xfer_bps ? drv->xfer_bps : 512;
@@ -492,7 +498,8 @@ static int fd_d88_seek(FDrive *drv, uint8_t head, uint8_t track, uint8_t sect)
     }
 
     idx = bdrv_d88_find_sector(bs, tidx, track, head, sect);
-    if (idx >= 0 && bdrv_d88_sector_info(bs, tidx, idx, &info) == 0) {
+    have_info = idx >= 0 && bdrv_d88_sector_info(bs, tidx, idx, &info) == 0;
+    if (have_info) {
         if ((int)info.size == bps) {
             recorded = true;
         } else if (drv->d88_stream && drv->d88_tidx == tidx) {
@@ -517,6 +524,9 @@ static int fd_d88_seek(FDrive *drv, uint8_t head, uint8_t track, uint8_t sect)
     drv->sect = sect;
     drv->d88_tidx = tidx;
     drv->d88_idx = idx;
+    drv->d88_deleted = have_info && info.deleted;
+    /* The recorded status is an ST1 value; keep the defined ST1 bits. */
+    drv->d88_err = have_info ? (info.status & 0xb7) : 0;
 
     if (recorded) {
         drv->d88_stream = false;
@@ -1151,10 +1161,12 @@ enum {
     FD_SR1_MA       = 0x01, /* Missing address mark */
     FD_SR1_NW       = 0x02, /* Not writable */
     FD_SR1_ND       = 0x04, /* No data */
+    FD_SR1_DE       = 0x20, /* Data error (CRC) */
     FD_SR1_EC       = 0x80, /* End of cylinder */
 };
 
 enum {
+    FD_SR2_DD       = 0x20, /* Deleted data mark */
     FD_SR2_SNS      = 0x04, /* Scan not satisfied */
     FD_SR2_SEH      = 0x08, /* Scan equal hit */
 };
@@ -1969,6 +1981,27 @@ static bool pc98fdc_dma_mode(FDCtrl *fdctrl)
 }
 
 /* Prepare a data transfer (either DMA or FIFO) */
+/*
+ * Fold the recorded layout of the current D88 sector into a transfer
+ * result: a deleted data mark sets ST2.DD, and a status recorded in
+ * the image (e.g. a data CRC error) ends the transfer abnormally with
+ * that status in ST1, as the real controller reported it.
+ */
+static void fd_d88_result(FDrive *drv, uint8_t *status0, uint8_t *status1,
+                          uint8_t *status2)
+{
+    if (!drv->d88) {
+        return;
+    }
+    if (drv->d88_deleted) {
+        *status2 |= FD_SR2_DD;
+    }
+    if (drv->d88_err) {
+        *status0 |= FD_SR0_ABNTERM;
+        *status1 |= drv->d88_err;
+    }
+}
+
 static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
 {
     FDrive *cur_drv;
@@ -1990,6 +2023,16 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
                    GET_CUR_DRV(fdctrl), kh, kt, ks,
                    fd_sector_calc(kh, kt, ks, cur_drv->last_sect,
                                   NUM_SIDES(cur_drv)));
+    if (!fdctrl->pc98_force_ready &&
+        (!cur_drv->blk || !blk_is_inserted(cur_drv->blk))) {
+        /* No medium in the selected drive: Not Ready, like hardware. */
+        fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM | FD_SR0_NOTRDY,
+                             0x00, 0x00);
+        fdctrl->fifo[3] = kt;
+        fdctrl->fifo[4] = kh;
+        fdctrl->fifo[5] = ks;
+        return;
+    }
     switch (fd_seek(cur_drv, kh, kt, ks, fdctrl->config & FD_CONFIG_EIS)) {
     case 2:
         /* sect too big */
@@ -2266,6 +2309,7 @@ static int pc98fdc_transfer_handler(void *opaque, int nchan, int dma_pos, int dm
         fdctrl->data_dir == FD_DIR_SCANH)
         status2 = FD_SR2_SEH;
     fdctrl->data_len -= len;
+    fd_d88_result(cur_drv, &status0, &status1, &status2);
     fdctrl_stop_transfer(fdctrl, status0, status1, status2);
  transfer_error:
 
@@ -2314,8 +2358,11 @@ static uint32_t fdctrl_read_data(FDCtrl *fdctrl)
         }
 
         if (++fdctrl->data_pos == fdctrl->data_len) {
+            uint8_t status0 = 0x00, status1 = 0x00, status2 = 0x00;
+
+            fd_d88_result(cur_drv, &status0, &status1, &status2);
             fdctrl->msr &= ~FD_MSR_RQM;
-            fdctrl_stop_transfer(fdctrl, 0x00, 0x00, 0x00);
+            fdctrl_stop_transfer(fdctrl, status0, status1, status2);
         }
         break;
 

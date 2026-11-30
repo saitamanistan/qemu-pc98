@@ -953,6 +953,8 @@ static void test_pc98_fdc_2hd_1024_dma_read(void)
  */
 typedef struct D88TestSector {
     uint8_t c, h, r, n;
+    uint8_t del;                    /* deleted data address mark */
+    uint8_t stat;                   /* recorded FDC status (ST1 bits) */
 } D88TestSector;
 
 typedef struct D88TestTrack {
@@ -996,6 +998,8 @@ static char *pc98_d88_create(uint8_t media, const D88TestTrack *tracks,
             uint8_t sh[16] = { s->c, s->h, s->r, s->n };
 
             stw_le_p(sh + 4, tracks[i].count);
+            sh[7] = s->del;
+            sh[8] = s->stat;
             stw_le_p(sh + 14, size);
             g_byte_array_append(body, sh, sizeof(sh));
             for (k = 0; k < size; k++) {
@@ -1213,6 +1217,157 @@ static void test_pc98_fdc_d88_mixed_dma_read(void)
     qtest_clock_step(qts, 1000000);
     qtest_memread(qts, dma_address, actual, sizeof(actual));
     g_assert_cmpmem(actual, sizeof(actual), expected, sizeof(expected));
+
+    qtest_quit(qts);
+    g_assert_cmpint(g_remove(image), ==, 0);
+}
+
+/* A data command on a drive with no medium reports Not Ready (ST0.NR) */
+static void test_pc98_fdc_no_media_not_ready(void)
+{
+    QTestState *qts;
+    uint8_t result[7];
+
+    qts = qtest_init("-machine pc9801 -nodefaults -display none");
+    qtest_outb(qts, PC98_FDC_CTRL,
+               PC98_FDC_CTRL_MOTOR | PC98_FDC_CTRL_NRESET);
+
+    pc98_fdc_send_read(qts, 0, 0, 1, 1, 1);
+    pc98_fdc_read_result(qts, result);
+    g_assert_cmphex(result[0] & 0x40, ==, 0x40);    /* abnormal termination */
+    g_assert_cmphex(result[0] & 0x08, ==, 0x08);    /* Not Ready */
+
+    qtest_quit(qts);
+}
+
+/* Same, addressed at unit 1 while only unit 0 has a medium */
+static void test_pc98_fdc_unit1_not_ready(void)
+{
+    g_autofree char *image = NULL;
+    D88TestSector secs[16];
+    D88TestTrack tracks[1];
+    QTestState *qts;
+    uint8_t result[7];
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        secs[i] = (D88TestSector){ 0, 0, i + 1, 1 };
+    }
+    tracks[0] = (D88TestTrack){ 0, 16, secs };
+    image = pc98_d88_create(0x10, tracks, 1);
+
+    qts = qtest_initf(
+        "-machine pc9801 -nodefaults -display none "
+        "-drive if=floppy,unit=0,format=d88,file=%s", image);
+    qtest_outb(qts, PC98_FDC_CTRL,
+               PC98_FDC_CTRL_MOTOR | PC98_FDC_CTRL_NRESET);
+
+    qtest_outb(qts, PC98_FDC_FIFO, FDC_CMD_READ_DATA);
+    qtest_outb(qts, PC98_FDC_FIFO, 0x01);           /* unit 1 */
+    qtest_outb(qts, PC98_FDC_FIFO, 0);              /* C */
+    qtest_outb(qts, PC98_FDC_FIFO, 0);              /* H */
+    qtest_outb(qts, PC98_FDC_FIFO, 1);              /* R */
+    qtest_outb(qts, PC98_FDC_FIFO, 1);              /* N */
+    qtest_outb(qts, PC98_FDC_FIFO, 1);              /* EOT */
+    qtest_outb(qts, PC98_FDC_FIFO, 0x2a);           /* GPL */
+    qtest_outb(qts, PC98_FDC_FIFO, 0xff);           /* DTL */
+    pc98_fdc_read_result(qts, result);
+    g_assert_cmphex(result[0] & 0x40, ==, 0x40);
+    g_assert_cmphex(result[0] & 0x08, ==, 0x08);    /* Not Ready */
+    g_assert_cmphex(result[0] & 0x03, ==, 0x01);    /* unit 1 */
+
+    qtest_quit(qts);
+    g_assert_cmpint(g_remove(image), ==, 0);
+}
+
+/* A sector recorded with a deleted data mark reads back with ST2.DD set */
+static void test_pc98_fdc_d88_deleted_sector(void)
+{
+    g_autofree char *image = NULL;
+    D88TestSector secs[16];
+    D88TestTrack tracks[1];
+    uint8_t expected[256];
+    uint8_t result[7];
+    QTestState *qts;
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        secs[i] = (D88TestSector){ 0, 0, i + 1, 1 };
+    }
+    secs[2].del = 1;                                /* R3 is deleted */
+    tracks[0] = (D88TestTrack){ 0, 16, secs };
+    image = pc98_d88_create(0x10, tracks, 1);
+
+    qts = qtest_initf(
+        "-machine pc9801 -nodefaults -display none "
+        "-drive if=floppy,unit=0,format=d88,file=%s", image);
+    qtest_outb(qts, PC98_FDC_CTRL,
+               PC98_FDC_CTRL_MOTOR | PC98_FDC_CTRL_NRESET);
+
+    /* the deleted sector: data is delivered, ST2 reports the mark */
+    d88_test_expect(expected, 0, 2, 256);
+    pc98_fdc_send_read(qts, 0, 0, 3, 1, 16);
+    for (i = 0; i < 256; i++) {
+        g_assert_cmphex(qtest_inb(qts, PC98_FDC_FIFO), ==, expected[i]);
+    }
+    pc98_fdc_read_result(qts, result);
+    g_assert_cmphex(result[0] & 0xc0, ==, 0x00);
+    g_assert_cmphex(result[2] & 0x20, ==, 0x20);    /* ST2 DD */
+
+    /* a normal neighbour: no DD */
+    pc98_fdc_send_read(qts, 0, 0, 2, 1, 16);
+    for (i = 0; i < 256; i++) {
+        qtest_inb(qts, PC98_FDC_FIFO);
+    }
+    pc98_fdc_read_result(qts, result);
+    g_assert_cmphex(result[2] & 0x20, ==, 0x00);
+
+    qtest_quit(qts);
+    g_assert_cmpint(g_remove(image), ==, 0);
+}
+
+/* A sector recorded with an FDC status (data error) reports it in ST1 */
+static void test_pc98_fdc_d88_recorded_status(void)
+{
+    g_autofree char *image = NULL;
+    D88TestSector secs[16];
+    D88TestTrack tracks[1];
+    uint8_t expected[256];
+    uint8_t result[7];
+    QTestState *qts;
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        secs[i] = (D88TestSector){ 0, 0, i + 1, 1 };
+    }
+    secs[4].stat = 0x20;                            /* R5: recorded DE */
+    tracks[0] = (D88TestTrack){ 0, 16, secs };
+    image = pc98_d88_create(0x10, tracks, 1);
+
+    qts = qtest_initf(
+        "-machine pc9801 -nodefaults -display none "
+        "-drive if=floppy,unit=0,format=d88,file=%s", image);
+    qtest_outb(qts, PC98_FDC_CTRL,
+               PC98_FDC_CTRL_MOTOR | PC98_FDC_CTRL_NRESET);
+
+    /* the data is delivered, the result carries the recorded error */
+    d88_test_expect(expected, 0, 4, 256);
+    pc98_fdc_send_read(qts, 0, 0, 5, 1, 16);
+    for (i = 0; i < 256; i++) {
+        g_assert_cmphex(qtest_inb(qts, PC98_FDC_FIFO), ==, expected[i]);
+    }
+    pc98_fdc_read_result(qts, result);
+    g_assert_cmphex(result[0] & 0x40, ==, 0x40);    /* abnormal termination */
+    g_assert_cmphex(result[1] & 0x20, ==, 0x20);    /* ST1 DE */
+
+    /* a clean neighbour: no error bits */
+    pc98_fdc_send_read(qts, 0, 0, 4, 1, 16);
+    for (i = 0; i < 256; i++) {
+        qtest_inb(qts, PC98_FDC_FIFO);
+    }
+    pc98_fdc_read_result(qts, result);
+    g_assert_cmphex(result[0] & 0xc0, ==, 0x00);
+    g_assert_cmphex(result[1], ==, 0x00);
 
     qtest_quit(qts);
     g_assert_cmpint(g_remove(image), ==, 0);
@@ -2343,6 +2498,14 @@ int main(int argc, char **argv)
                    test_pc98_fdc_d88_mixed_dma_read);
     qtest_add_func("/pc98/fdc/d88/stream-fallback-read",
                    test_pc98_fdc_d88_stream_fallback_read);
+    qtest_add_func("/pc98/fdc/no-media-not-ready",
+                   test_pc98_fdc_no_media_not_ready);
+    qtest_add_func("/pc98/fdc/unit1-not-ready",
+                   test_pc98_fdc_unit1_not_ready);
+    qtest_add_func("/pc98/fdc/d88/deleted-sector",
+                   test_pc98_fdc_d88_deleted_sector);
+    qtest_add_func("/pc98/fdc/d88/recorded-status",
+                   test_pc98_fdc_d88_recorded_status);
     qtest_add_func("/pc98/fdc/d88/2dd-256-pio-read",
                    test_pc98_fdc_d88_2dd_256_pio_read);
     qtest_add_func("/pc98/keyboard/status",

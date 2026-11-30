@@ -49,6 +49,7 @@
 typedef struct NFDSector {
     uint8_t c, h, r, n;
     uint8_t status;
+    bool deleted;
     uint32_t logical_size;
     int64_t offset;
     uint32_t voffset;
@@ -185,6 +186,7 @@ static int nfd_open(BlockDriverState *bs, QDict *options, int flags,
             sec->r = e[2];
             sec->n = e[3];
             sec->status = e[6];
+            sec->deleted = e[5] != 0;
             sec->logical_size = 128u << e[3];
             sec->offset = data_off;
             sec->voffset = t->bytes;
@@ -369,7 +371,7 @@ int bdrv_nfd_sector_info(BlockDriverState *bs, int tidx, int idx,
     info->r = sec->r;
     info->n = sec->n;
     info->size = sec->logical_size;
-    info->deleted = false;
+    info->deleted = sec->deleted;
     info->status = sec->status;
     info->voffset = (int64_t)tidx * s->slot_size + sec->voffset;
     return 0;
