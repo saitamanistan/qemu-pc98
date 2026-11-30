@@ -947,6 +947,308 @@ static void test_pc98_fdc_2hd_1024_dma_read(void)
     g_assert_cmpint(g_remove(image), ==, 0);
 }
 
+/*
+ * D88 floppy images: real track layouts (mixed sector sizes, wrong IDs,
+ * duplicate IDs, unrecorded tracks) read straight from the image.
+ */
+typedef struct D88TestSector {
+    uint8_t c, h, r, n;
+} D88TestSector;
+
+typedef struct D88TestTrack {
+    int tidx;                       /* D88 track table index */
+    int count;
+    const D88TestSector *secs;
+} D88TestTrack;
+
+/* Sector data: depends on track index, position in the track and offset */
+static uint8_t d88_test_byte(int tidx, int pos, int k)
+{
+    return (uint8_t)(tidx * 29 + pos * 17 + k * 7 + (k >> 8) * 3 + 5);
+}
+
+static void d88_test_expect(uint8_t *buf, int tidx, int pos, int size)
+{
+    int k;
+
+    for (k = 0; k < size; k++) {
+        buf[k] = d88_test_byte(tidx, pos, k);
+    }
+}
+
+static char *pc98_d88_create(uint8_t media, const D88TestTrack *tracks,
+                             int ntracks)
+{
+    g_autoptr(GError) err = NULL;
+    uint8_t hdr[688] = { 0 };
+    GByteArray *body = g_byte_array_new();
+    char *path = NULL;
+    uint32_t total;
+    int fd, i, j, k;
+
+    for (i = 0; i < ntracks; i++) {
+        uint32_t off = sizeof(hdr) + body->len;
+
+        stl_le_p(hdr + 0x20 + 4 * tracks[i].tidx, off);
+        for (j = 0; j < tracks[i].count; j++) {
+            const D88TestSector *s = &tracks[i].secs[j];
+            uint16_t size = 128 << s->n;
+            uint8_t sh[16] = { s->c, s->h, s->r, s->n };
+
+            stw_le_p(sh + 4, tracks[i].count);
+            stw_le_p(sh + 14, size);
+            g_byte_array_append(body, sh, sizeof(sh));
+            for (k = 0; k < size; k++) {
+                uint8_t b = d88_test_byte(tracks[i].tidx, j, k);
+
+                g_byte_array_append(body, &b, 1);
+            }
+        }
+    }
+    hdr[0x1b] = media;
+    total = sizeof(hdr) + body->len;
+    stl_le_p(hdr + 0x1c, total);
+
+    fd = g_file_open_tmp("qemu-pc98-d88-XXXXXX", &path, &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(qemu_write_full(fd, hdr, sizeof(hdr)), ==, sizeof(hdr));
+    g_assert_cmpint(qemu_write_full(fd, body->data, body->len), ==, body->len);
+    close(fd);
+    g_byte_array_free(body, true);
+    return path;
+}
+
+/* 2HD with 16x256 on track 0 and mixed/odd layouts elsewhere */
+static char *pc98_d88_create_mixed(void)
+{
+    static D88TestSector t0[16], t1[5], t4[2];
+    static const D88TestSector t2[] = {
+        { 1, 0, 1, 1 }, { 1, 0, 2, 2 }, { 1, 0, 3, 3 },
+        { 7, 1, 4, 1 },                 /* ID C/H disagree with position */
+    };
+    D88TestTrack tracks[4];
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        t0[i] = (D88TestSector){ 0, 0, i + 1, 1 };
+    }
+    for (i = 0; i < 5; i++) {
+        t1[i] = (D88TestSector){ 0, 1, i + 1, 3 };
+    }
+    t4[0] = (D88TestSector){ 2, 0, 1, 2 };  /* duplicate R=1 */
+    t4[1] = (D88TestSector){ 2, 0, 1, 2 };
+    tracks[0] = (D88TestTrack){ 0, 16, t0 };
+    tracks[1] = (D88TestTrack){ 1, 5, t1 };
+    tracks[2] = (D88TestTrack){ 2, 4, t2 };
+    tracks[3] = (D88TestTrack){ 4, 2, t4 };
+    /* track 3 (cylinder 1, head 1) and 5 (cylinder 2, head 1): unrecorded */
+    return pc98_d88_create(0x20, tracks, 4);
+}
+
+static void pc98_fdc_send_read(QTestState *qts, uint8_t cyl, uint8_t head,
+                               uint8_t r, uint8_t n, uint8_t eot)
+{
+    qtest_outb(qts, PC98_FDC_FIFO, FDC_CMD_READ_DATA);
+    qtest_outb(qts, PC98_FDC_FIFO, 0x00);
+    qtest_outb(qts, PC98_FDC_FIFO, cyl);
+    qtest_outb(qts, PC98_FDC_FIFO, head);
+    qtest_outb(qts, PC98_FDC_FIFO, r);
+    qtest_outb(qts, PC98_FDC_FIFO, n);
+    qtest_outb(qts, PC98_FDC_FIFO, eot);
+    qtest_outb(qts, PC98_FDC_FIFO, 0x2a);
+    qtest_outb(qts, PC98_FDC_FIFO, 0xff);
+}
+
+static void pc98_fdc_read_result(QTestState *qts, uint8_t result[7])
+{
+    int i;
+
+    for (i = 0; i < 7; i++) {
+        result[i] = qtest_inb(qts, PC98_FDC_FIFO);
+    }
+    g_assert_cmphex(qtest_inb(qts, PC98_FDC_MSR), ==, FDC_MSR_RQM);
+}
+
+/* PIO read of one sector, expecting @size bytes of pattern (tidx, pos) */
+static void pc98_fdc_pio_read_ok(QTestState *qts, uint8_t cyl, uint8_t head,
+                                 uint8_t r, uint8_t n, uint8_t eot,
+                                 int tidx, int pos)
+{
+    uint8_t expected[1024];
+    uint8_t result[7];
+    int size = 128 << n;
+    int i;
+
+    d88_test_expect(expected, tidx, pos, size);
+    pc98_fdc_send_read(qts, cyl, head, r, n, eot);
+    for (i = 0; i < size; i++) {
+        g_assert_cmphex(qtest_inb(qts, PC98_FDC_FIFO), ==, expected[i]);
+    }
+    pc98_fdc_read_result(qts, result);
+    g_assert_cmphex(result[0] & 0xc0, ==, 0x00);
+    g_assert_cmphex(result[1], ==, 0x00);
+    g_assert_cmphex(result[2], ==, 0x00);
+    g_assert_cmphex(result[3], ==, cyl);
+    g_assert_cmphex(result[4], ==, head);
+    g_assert_cmphex(result[5], ==, r);
+    g_assert_cmphex(result[6], ==, n);
+}
+
+static void pc98_fdc_pio_read_nodata(QTestState *qts, uint8_t cyl,
+                                     uint8_t head, uint8_t r, uint8_t n,
+                                     uint8_t eot)
+{
+    uint8_t result[7];
+
+    pc98_fdc_send_read(qts, cyl, head, r, n, eot);
+    pc98_fdc_read_result(qts, result);
+    g_assert_cmphex(result[0] & 0xc0, ==, FDC_ST0_ABNTERM);
+    g_assert_cmphex(result[1] & FDC_ST1_NO_DATA, ==, FDC_ST1_NO_DATA);
+}
+
+static void test_pc98_fdc_d88_mixed_pio_read(void)
+{
+    g_autofree char *image = pc98_d88_create_mixed();
+    QTestState *qts;
+
+    qts = qtest_initf(
+        "-machine pc9801 -nodefaults -display none "
+        "-drive if=floppy,unit=0,format=d88,file=%s", image);
+    qtest_outb(qts, PC98_FDC_CTRL,
+               PC98_FDC_CTRL_MOTOR | PC98_FDC_CTRL_NRESET);
+
+    /* 256-byte sectors on track 0 */
+    pc98_fdc_pio_read_ok(qts, 0, 0, 3, 1, 16, 0, 2);
+    pc98_fdc_pio_read_ok(qts, 0, 0, 16, 1, 16, 0, 15);
+    /* 1024-byte sectors on the next track */
+    pc98_fdc_pio_read_ok(qts, 0, 1, 2, 3, 5, 1, 1);
+    /* 256/512/1024 mixed in one track, and an ID with wrong C/H */
+    pc98_fdc_pio_read_ok(qts, 1, 0, 1, 1, 4, 2, 0);
+    pc98_fdc_pio_read_ok(qts, 1, 0, 2, 2, 4, 2, 1);
+    pc98_fdc_pio_read_ok(qts, 1, 0, 3, 3, 4, 2, 2);
+    pc98_fdc_pio_read_ok(qts, 1, 0, 4, 1, 4, 2, 3);
+    /* duplicate sector ID: the first one in rotational order wins */
+    pc98_fdc_pio_read_ok(qts, 2, 0, 1, 2, 1, 4, 0);
+
+    /* size code that does not match the recorded sector */
+    pc98_fdc_pio_read_nodata(qts, 0, 0, 3, 3, 16);
+    /* sector that is not on the track */
+    pc98_fdc_pio_read_nodata(qts, 0, 1, 9, 3, 9);
+    /* track that is not recorded */
+    pc98_fdc_pio_read_nodata(qts, 2, 1, 1, 2, 1);
+
+    qtest_quit(qts);
+    g_assert_cmpint(g_remove(image), ==, 0);
+}
+
+static void test_pc98_fdc_d88_read_id(void)
+{
+    g_autofree char *image = pc98_d88_create_mixed();
+    /* READ ID walks the track in recorded order, reporting IDs as written */
+    static const uint8_t expect[][4] = {
+        { 1, 0, 2, 2 }, { 1, 0, 3, 3 }, { 7, 1, 4, 1 }, { 1, 0, 1, 1 },
+        { 1, 0, 2, 2 },
+    };
+    QTestState *qts;
+    uint8_t result[7];
+    int i;
+
+    qts = qtest_initf(
+        "-machine pc9801 -nodefaults -display none "
+        "-drive if=floppy,unit=0,format=d88,file=%s", image);
+    qtest_outb(qts, PC98_FDC_CTRL,
+               PC98_FDC_CTRL_MOTOR | PC98_FDC_CTRL_NRESET);
+
+    /* put the head on track 2 (cylinder 1, head 0) */
+    pc98_fdc_pio_read_ok(qts, 1, 0, 1, 1, 4, 2, 0);
+    for (i = 0; i < G_N_ELEMENTS(expect); i++) {
+        qtest_outb(qts, PC98_FDC_FIFO, FDC_CMD_READ_ID);
+        qtest_outb(qts, PC98_FDC_FIFO, 0x00);
+        pc98_fdc_read_result(qts, result);
+        g_assert_cmphex(result[0] & 0xc0, ==, 0x00);
+        g_assert_cmphex(result[3], ==, expect[i][0]);
+        g_assert_cmphex(result[4], ==, expect[i][1]);
+        g_assert_cmphex(result[5], ==, expect[i][2]);
+        g_assert_cmphex(result[6], ==, expect[i][3]);
+    }
+
+    qtest_quit(qts);
+    g_assert_cmpint(g_remove(image), ==, 0);
+}
+
+static void test_pc98_fdc_d88_mixed_dma_read(void)
+{
+    g_autofree char *image = pc98_d88_create_mixed();
+    uint8_t expected[256 + 512 + 1024];
+    uint8_t actual[sizeof(expected)];
+    const uint16_t dma_address = 0x8000;
+    const uint16_t dma_count = sizeof(expected) - 1;
+    QTestState *qts;
+
+    d88_test_expect(expected, 2, 0, 256);
+    d88_test_expect(expected + 256, 2, 1, 512);
+    d88_test_expect(expected + 256 + 512, 2, 2, 1024);
+
+    qts = qtest_initf(
+        "-machine pc9801 -nodefaults -display none "
+        "-drive if=floppy,unit=0,format=d88,file=%s", image);
+
+    qtest_outb(qts, PC98_DMA_RESET, 0);
+    qtest_outb(qts, PC98_DMA_CLEAR_FF, 0);
+    qtest_outb(qts, PC98_DMA2_ADDR, dma_address & 0xff);
+    qtest_outb(qts, PC98_DMA2_ADDR, dma_address >> 8);
+    qtest_outb(qts, PC98_DMA2_COUNT, dma_count & 0xff);
+    qtest_outb(qts, PC98_DMA2_COUNT, dma_count >> 8);
+    qtest_outb(qts, PC98_DMA2_PAGE, 0);
+    qtest_outb(qts, PC98_DMA_MODE, 0x46);
+    qtest_outb(qts, PC98_DMA2_MASK, 0x02);
+
+    qtest_outb(qts, PC98_FDC_CTRL,
+               PC98_FDC_CTRL_MOTOR | PC98_FDC_CTRL_DMA_EN |
+               PC98_FDC_CTRL_NRESET);
+    /* sectors 1 (256 bytes) through 3 (1024 bytes) of one track */
+    pc98_fdc_send_read(qts, 1, 0, 1, 1, 3);
+
+    qtest_clock_step(qts, 1000000);
+    qtest_memread(qts, dma_address, actual, sizeof(actual));
+    g_assert_cmpmem(actual, sizeof(actual), expected, sizeof(expected));
+
+    qtest_quit(qts);
+    g_assert_cmpint(g_remove(image), ==, 0);
+}
+
+/* 2DD with 16 x 256 bytes on every track, like many PC-98 game disks */
+static void test_pc98_fdc_d88_2dd_256_pio_read(void)
+{
+    g_autofree char *image = NULL;
+    D88TestSector secs[16];
+    D88TestTrack tracks[8];
+    QTestState *qts;
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        secs[i] = (D88TestSector){ 0, 0, i + 1, 1 };
+    }
+    for (i = 0; i < 8; i++) {
+        tracks[i] = (D88TestTrack){ i, 16, secs };
+    }
+    image = pc98_d88_create(0x10, tracks, 8);
+
+    qts = qtest_initf(
+        "-machine pc9801 -nodefaults -display none "
+        "-drive if=floppy,unit=0,format=d88,file=%s", image);
+    qtest_outb(qts, PC98_FDC_CTRL,
+               PC98_FDC_CTRL_MOTOR | PC98_FDC_CTRL_NRESET);
+
+    /* cylinder 3, head 1 is track 7 of the image */
+    pc98_fdc_pio_read_ok(qts, 3, 1, 16, 1, 16, 7, 15);
+    pc98_fdc_pio_read_ok(qts, 0, 0, 1, 1, 16, 0, 0);
+    /* 80 cylinders are not recorded: cylinder 4 is out of range */
+    qtest_quit(qts);
+    g_assert_cmpint(g_remove(image), ==, 0);
+}
+
 static void test_pc98_basic_rom_bank(void)
 {
     static const uint8_t expected[] = "PC98BAS1";
@@ -1990,6 +2292,14 @@ int main(int argc, char **argv)
                    test_pc98_fdc_seek_sense_interrupt);
     qtest_add_func("/pc98/fdc/2dd-256-d88-pio-read",
                    test_pc98_fdc_2dd_256_d88_pio_read);
+    qtest_add_func("/pc98/fdc/d88/mixed-pio-read",
+                   test_pc98_fdc_d88_mixed_pio_read);
+    qtest_add_func("/pc98/fdc/d88/read-id",
+                   test_pc98_fdc_d88_read_id);
+    qtest_add_func("/pc98/fdc/d88/mixed-dma-read",
+                   test_pc98_fdc_d88_mixed_dma_read);
+    qtest_add_func("/pc98/fdc/d88/2dd-256-pio-read",
+                   test_pc98_fdc_d88_2dd_256_pio_read);
     qtest_add_func("/pc98/keyboard/status",
                    test_pc98_keyboard_status);
     qtest_add_func("/pc98/basic/rom-bank",
