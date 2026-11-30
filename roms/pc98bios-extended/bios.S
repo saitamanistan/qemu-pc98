@@ -1507,7 +1507,7 @@ int18_mode_set:
 	 * replacing the whole byte makes NTDETECT later see a pre-Xa CRT.
 	 * NEC firmware preserves both bits (84h becomes 80h).
 	 */
-	andb	$0x7f, %al
+	andb	$0x3f, %al
 	andb	$0xc0, CRT_MODE
 	orb	%al, CRT_MODE
 	/*
@@ -1587,8 +1587,7 @@ int18_cursor_type:
 	pushw	%ax
 	andb	$0x01, %al
 	shlb	$5, %al
-	movb	%al, CRT_CURSOR
-	andb	$0xbf, CRT_CURSOR	/* shape change hides the cursor */
+	movb	%al, CRT_CURSOR		/* 00h/20h: clears the visibility bit */
 	call	gdc_cursor_form
 	popw	%ax
 	jmp	int18_return
@@ -1962,6 +1961,7 @@ gdc_cursor_form:
 1:
 	outb	%al, %dx
 	movb	CRT_CURSOR, %al
+	andb	$0xbf, %al		/* bit 6 is the visibility flag, not CSRFORM data */
 	outb	%al, %dx
 	movb	CRT_RASTER, %bl
 	shlb	$3, %bl
