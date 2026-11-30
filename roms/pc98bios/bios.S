@@ -4008,6 +4008,10 @@ keyboard_ctrl_xfer:
  * Called from POST and from INT 18h AH=0Ah (text mode set).  INT 18h AH=0Eh
  * keeps its single-area behaviour for callers such as the Windows 2000
  * loader, which deliberately replaces the whole display area.
+ *
+ * The two-page text VRAM layout and the SCROLL descriptor are described in
+ * the PC-9801 Programmer's Bible and the PC-9800 Technical Data Book; the
+ * same 24+1 shape is programmed by np21w's bios0x18_0e.
  */
 text_areas_init:
 	pushw	%ax
