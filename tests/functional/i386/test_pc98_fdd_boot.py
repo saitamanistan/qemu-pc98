@@ -105,6 +105,28 @@ class PC98FddBootTest(QemuSystemTest):
     def test_1440k_ipl_without_ibmpc_signature(self):
         self.boot_floppy('pc98-1440k.img', 2 * 80 * 18 * 512)
 
+    def make_fdi(self, name, cyls=77, heads=2, spt=8, secsize=1024):
+        """Build a minimal Anex86 FDI image whose first sector is the IPL."""
+        header_size = 4096
+        data_size = cyls * heads * spt * secsize
+        hdr = bytearray(header_size)
+        struct.pack_into('<I', hdr, 0x08, header_size)
+        struct.pack_into('<I', hdr, 0x0c, data_size)
+        struct.pack_into('<I', hdr, 0x10, secsize)
+        struct.pack_into('<I', hdr, 0x14, spt)
+        struct.pack_into('<I', hdr, 0x18, heads)
+        struct.pack_into('<I', hdr, 0x1c, cyls)
+        image = self.scratch_file(name)
+        with open(image, 'wb') as f:
+            f.write(hdr)
+            f.write(self.IPL)
+            f.truncate(header_size + data_size)
+        return image
+
+    def test_fdi_2hd_ipl(self):
+        image = self.make_fdi('pc98-2hd.fdi')
+        self.run_boot(image, 'fdi')
+
     def test_d88_2hd_ipl(self):
         image = self.make_d88('pc98-2hd.d88', 0x20, 77, 8, 3)
         self.run_boot(image, 'd88')
