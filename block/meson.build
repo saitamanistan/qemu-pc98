@@ -15,6 +15,8 @@ block_ss.add(files(
   'create.c',
   'crypto.c',
   'd88.c',
+  'fdi.c',
+  'nfd.c',
   'dirty-bitmap.c',
   'filter-compress.c',
   'graph-lock.c',
