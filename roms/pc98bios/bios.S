@@ -97,6 +97,16 @@
 	.equ	TIMER_EVENT_SLOT_SIZE,	10
 	.equ	TIMER_EVENT_SLOT_COUNT,	4
 	.equ	SYSTEM_FLAGS,	0x0500
+	/*
+	 * State carried across an INT 1Bh transfer.  Some loaders keep
+	 * their stack inside the destination buffer, so the disk code cannot
+	 * rely on BP-relative frame slots during the data phase.
+	 */
+	.equ	FDD_XFER_UNIT,	0x05fa
+	.equ	FDD_XFER_SEEK,	0x05fb
+	.equ	FDD_XFER_MOVED,	0x05fc
+	.equ	FDD_XFER_ERR,	0x05fd
+	.equ	FDD_FRAME_SAVE,	0x9f00
 
 	.macro	set_vector number, handler
 	movw	$(\handler - FD80_FILE_BASE), (4 * \number)
@@ -2184,6 +2194,13 @@ fdd_int1b:
 	andb	$0x0f, %al
 	cmpb	$0x03, %al
 	je	fdd_int1b_init
+	/*
+	 * PC-88 derived loaders issue INITIALIZE as AH=10h,
+	 * which the low-nibble dispatch would otherwise reject, making their
+	 * retry loops spin forever.
+	 */
+	testb	%al, %al
+	je	fdd_int1b_init
 	cmpb	$0x04, %al
 	je	fdd_int1b_sense
 	cmpb	$0x06, %al
@@ -2258,105 +2275,10 @@ fdd_int1b_read_id:
 	jmp	fdd_int1b_success
 
 fdd_int1b_read:
-	movb	-2(%bp), %al
-	call	fdd_initialize
-	jc	fdd_int1b_not_ready
-
-	/* ES:BP is the public buffer; BX is its byte count. */
-	movw	0(%bp), %di
-	movw	-4(%bp), %si
-	movb	-5(%bp), %bh		/* original CH: sector-size code N */
-	movb	-6(%bp), %bl		/* original CL: cylinder */
-	movw	-8(%bp), %dx		/* original DH=head, DL=sector */
-	movw	$512, %cx
-	cmpb	$2, %bh
-	ja	4f
-	movb	$2, %bh		/* NEC BIOS normalizes partial calls to N=2 */
-	jmp	1f
-4:
-	shlw	$1, %cx
-	cmpb	$3, %bh
-	jne	fdd_int1b_bad_parameter
-	movb	$8, %ah
-	jmp	2f
-1:
-	movb	$18, %ah
-2:
-	testb	$0x10, -1(%bp)		/* public SEEK bit */
-	jz	3f
-	movb	-2(%bp), %al
-	call	fdd_seek_track
-	jc	fdd_int1b_io_error
-3:
-	testw	%si, %si
-	jz	fdd_int1b_success
-	movb	-2(%bp), %al
-	call	fdd_read_one
-	jc	fdd_int1b_io_error
-	cmpw	%cx, %si
-	jbe	fdd_int1b_success
-	subw	%cx, %si
-
-	/* Advance CHS according to the selected physical format. */
-	incb	%dl
-	cmpb	%ah, %dl
-	jbe	2b
-	movb	$1, %dl
-	xorb	$1, %dh
-	testb	%dh, %dh
-	jnz	2b
-	incb	%bl
-	jmp	2b
+	jmp	fdd_read_impl
 
 fdd_int1b_write:
-	movb	-2(%bp), %al
-	call	fdd_initialize
-	jc	fdd_int1b_not_ready
-
-	/* ES:BP is the public buffer; BX is its byte count. */
-	movw	0(%bp), %di
-	movw	-4(%bp), %si
-	movb	-5(%bp), %bh		/* original CH: sector-size code N */
-	movb	-6(%bp), %bl		/* original CL: cylinder */
-	movw	-8(%bp), %dx		/* original DH=head, DL=sector */
-	movw	$512, %cx
-	cmpb	$2, %bh
-	ja	4f
-	movb	$2, %bh
-	jmp	1f
-4:
-	shlw	$1, %cx
-	cmpb	$3, %bh
-	jne	fdd_int1b_bad_parameter
-	movb	$8, %ah
-	jmp	2f
-1:
-	movb	$18, %ah
-2:
-	testb	$0x10, -1(%bp)
-	jz	3f
-	movb	-2(%bp), %al
-	call	fdd_seek_track
-	jc	fdd_int1b_io_error
-3:
-	testw	%si, %si
-	jz	fdd_int1b_success
-	movb	-2(%bp), %al
-	call	fdd_write_one
-	jc	fdd_int1b_io_error
-	cmpw	%cx, %si
-	jbe	fdd_int1b_success
-	subw	%cx, %si
-
-	incb	%dl
-	cmpb	%ah, %dl
-	jbe	2b
-	movb	$1, %dl
-	xorb	$1, %dh
-	testb	%dh, %dh
-	jnz	2b
-	incb	%bl
-	jmp	2b
+	jmp	fdd_write_impl
 
 fdd_int1b_format:
 	movb	-2(%bp), %al
@@ -2436,6 +2358,7 @@ fdd_initialize:
 	movb	%al, %ah
 	andb	$0xf0, %ah
 	pushw	%dx
+	call	fdd_drain_results
 	movw	$FDC_MODE, %dx
 	movb	$0x07, %al		/* 1-MiB ports, FDD order, motor control */
 	outb	%al, %dx
@@ -3920,6 +3843,441 @@ pegc_probe:
 	movb	$0x06, %al		/* protect extended mode writes */
 	outb	%al, $GDC_MODE_2
 	popw	%dx
+	popw	%ax
+	ret
+
+/*
+ * Convert a public INT 1Bh sector-size code into the FDC transfer form.
+ *
+ * Input:  BH = N (logical sector size 128 << N)
+ * Output: BH = N passed to the FDC, CX = bytes per sector, AH = EOT,
+ *         CF = 1 when N is unsupported.
+ *
+ * N=1 (256-byte sectors) is not a NEC format, but PC-88 ports
+ * put 16 of them on a track and expect the BIOS to pass the
+ * code through.  NEC's own media use N=2 (512) and N=3 (1024); N=0 keeps
+ * the historical rounding up to 512 bytes.
+ */
+fdd_size_select:
+	movw	$512, %cx
+	cmpb	$2, %bh
+	ja	1f
+	cmpb	$1, %bh
+	jne	2f
+	movw	$256, %cx
+	movb	$16, %ah
+	clc
+	ret
+2:
+	movb	$2, %bh
+	movb	$18, %ah
+	clc
+	ret
+1:
+	cmpb	$3, %bh
+	jne	3f
+	shlw	$1, %cx
+	movb	$8, %ah
+	clc
+	ret
+3:
+	stc
+	ret
+
+fdd_read_impl:
+	movb	FDD_XFER_UNIT, %al
+	call	fdd_initialize
+	jc	fdd_int1b_not_ready
+
+	/* ES:BP is the public buffer; BX is its byte count. */
+	movw	0(%bp), %di
+	movw	-4(%bp), %si
+	movb	-5(%bp), %bh		/* original CH: sector-size code N */
+	movb	-6(%bp), %bl		/* original CL: cylinder */
+	movw	-8(%bp), %dx		/* original DH=head, DL=sector */
+	movb	FDD_XFER_UNIT, %al
+	movb	%al, FDD_XFER_UNIT
+	movb	-1(%bp), %al		/* original AH: public SEEK bit */
+	andb	$0x10, %al
+	movb	%al, FDD_XFER_SEEK
+	call	fdd_size_select
+	jc	fdd_int1b_bad_parameter
+
+	movb	$0, FDD_XFER_MOVED
+	movb	$0, FDD_XFER_ERR
+
+	/*
+	 * PC-88 ports copy a whole track to 0x600 while their
+	 * stack sits at 0x700, so the destination overlaps the caller's stack.
+	 * The NEC BIOS works from its own stack; do the same here, because a
+	 * push inside the data phase would otherwise be overwritten by the
+	 * sector data (and the IRET frame with it).
+	 */
+	pushw	%ax
+	pushw	%bx
+	pushw	%cx
+	pushw	%dx
+	pushw	%si
+	pushw	%di
+	pushw	%es
+	xorl	%eax, %eax
+	movw	%es, %ax
+	shll	$4, %eax
+	movzwl	%di, %ecx
+	addl	%ecx, %eax		/* EAX = buffer start */
+	movzwl	%si, %ecx
+	addl	%eax, %ecx		/* ECX = buffer end */
+	xorl	%edx, %edx
+	movw	%ss, %dx
+	shll	$4, %edx
+	movzwl	%sp, %ebx
+	addl	%ebx, %edx		/* EDX = stack top */
+	leal	-0x40(%edx), %ebx
+	cmpl	%edx, %eax
+	jae	1f			/* buffer above the stack */
+	cmpl	%ebx, %ecx
+	jbe	1f			/* buffer below the stack */
+
+	/* Overlap: copy the 12-word interrupt frame to a scratch area. */
+	movw	%sp, %si
+	addw	$0x0e, %si		/* frame begins above our 7 pushes */
+	movw	%ss, %ax
+	movw	%ax, %ds
+	xorw	%ax, %ax
+	movw	%ax, %es
+	movw	$FDD_FRAME_SAVE, %di
+	movw	$12, %cx
+	rep	movsw
+	xorw	%ax, %ax
+	movw	%ax, %ds
+	movw	%ss, FDD_FRAME_SAVE + 24	/* old SS */
+	movw	%sp, %ax
+	addw	$0x0e, %ax
+	movw	%ax, FDD_FRAME_SAVE + 26	/* old SP */
+
+	/* Prefer a stack directly above the buffer. */
+	movzwl	FDD_FRAME_SAVE, %eax		/* buffer segment */
+	shll	$4, %eax
+	movzwl	FDD_FRAME_SAVE + 16, %ecx	/* buffer offset */
+	addl	%ecx, %eax
+	movzwl	FDD_FRAME_SAVE + 12, %ecx	/* byte count */
+	addl	%ecx, %eax
+	addl	$15, %eax
+	andl	$-16, %eax
+	cmpl	$0x9ef00, %eax
+	jbe	2f
+	/* No room above: place the stack below the buffer instead. */
+	movzwl	FDD_FRAME_SAVE, %eax
+	shll	$4, %eax
+	movzwl	FDD_FRAME_SAVE + 16, %ecx
+	addl	%ecx, %eax
+	andl	$-16, %eax
+	subl	$0x100, %eax
+	cmpl	$0x800, %eax
+	jb	3f
+2:
+	shrl	$4, %eax
+	cli
+	movw	%ax, %ss
+	movw	$0x0100, %sp
+	sti
+	movb	$1, FDD_XFER_MOVED
+	/* Reload the transfer registers from the saved frame. */
+	movw	FDD_FRAME_SAVE, %ax
+	movw	%ax, %es
+	movw	FDD_FRAME_SAVE + 12, %si	/* byte count */
+	movw	FDD_FRAME_SAVE + 10, %bx	/* CL=C, CH=N */
+	movw	FDD_FRAME_SAVE + 8, %dx		/* DH=H, DL=R */
+	movw	FDD_FRAME_SAVE + 16, %di	/* buffer offset */
+	movb	FDD_FRAME_SAVE + 14, %al	/* public unit */
+	movb	%al, FDD_XFER_UNIT
+	call	fdd_size_select
+	jmp	4f
+3:
+	/* Relocation impossible: keep the caller's stack. */
+	popw	%es
+	popw	%di
+	popw	%si
+	popw	%dx
+	popw	%cx
+	popw	%bx
+	popw	%ax
+	xorw	%ax, %ax
+	movw	%ax, %ds
+	jmp	4f
+1:
+	popw	%es
+	popw	%di
+	popw	%si
+	popw	%dx
+	popw	%cx
+	popw	%bx
+	popw	%ax
+4:
+	testb	$0x10, FDD_XFER_SEEK
+	jz	5f
+	movb	FDD_XFER_UNIT, %al
+	call	fdd_seek_track
+	jc	7f
+5:
+	testw	%si, %si
+	jz	6f
+	movb	FDD_XFER_UNIT, %al
+	call	fdd_read_one
+	jc	7f
+	cmpw	%cx, %si
+	jbe	6f
+	subw	%cx, %si
+
+	/* Advance CHS according to the selected physical format. */
+	incb	%dl
+	cmpb	%ah, %dl
+	jbe	4b
+	movb	$1, %dl
+	xorb	$1, %dh
+	testb	%dh, %dh
+	jnz	4b
+	incb	%bl
+	jmp	4b
+6:
+	jmp	8f
+7:
+	movb	$1, FDD_XFER_ERR
+8:
+	cmpb	$0, FDD_XFER_MOVED
+	je	9f
+	/* Put the frame back where the caller expects it. */
+	cli
+	movw	FDD_FRAME_SAVE + 24, %ax
+	movw	%ax, %ss
+	movw	FDD_FRAME_SAVE + 26, %sp
+	sti
+	movw	%ss, %ax
+	movw	%ax, %es
+	movw	%sp, %di
+	xorw	%ax, %ax
+	movw	%ax, %ds
+	movw	$FDD_FRAME_SAVE, %si
+	movw	$12, %cx
+	cld
+	rep	movsw
+	movb	$0, FDD_XFER_MOVED
+9:
+	cmpb	$0, FDD_XFER_ERR
+	jne	fdd_int1b_io_error
+	jmp	fdd_int1b_success
+
+
+fdd_write_impl:
+	movb	-2(%bp), %al
+	call	fdd_initialize
+	jc	fdd_int1b_not_ready
+
+	/* ES:BP is the public buffer; BX is its byte count. */
+	movw	0(%bp), %di
+	movw	-4(%bp), %si
+	movb	-5(%bp), %bh		/* original CH: sector-size code N */
+	movb	-6(%bp), %bl		/* original CL: cylinder */
+	movw	-8(%bp), %dx		/* original DH=head, DL=sector */
+	movb	-2(%bp), %al
+	movb	%al, FDD_XFER_UNIT
+	movb	-1(%bp), %al		/* original AH: public SEEK bit */
+	andb	$0x10, %al
+	movb	%al, FDD_XFER_SEEK
+	call	fdd_size_select
+	jc	fdd_int1b_bad_parameter
+
+	movb	$0, FDD_XFER_MOVED
+	movb	$0, FDD_XFER_ERR
+
+	/*
+	 * PC-88 ports copy a whole track to 0x600 while their
+	 * stack sits at 0x700, so the destination overlaps the caller's stack.
+	 * The NEC BIOS works from its own stack; do the same here, because a
+	 * push inside the data phase would otherwise be overwritten by the
+	 * sector data (and the IRET frame with it).
+	 */
+	pushw	%ax
+	pushw	%bx
+	pushw	%cx
+	pushw	%dx
+	pushw	%si
+	pushw	%di
+	pushw	%es
+	xorl	%eax, %eax
+	movw	%es, %ax
+	shll	$4, %eax
+	movzwl	%di, %ecx
+	addl	%ecx, %eax		/* EAX = buffer start */
+	movzwl	%si, %ecx
+	addl	%eax, %ecx		/* ECX = buffer end */
+	xorl	%edx, %edx
+	movw	%ss, %dx
+	shll	$4, %edx
+	movzwl	%sp, %ebx
+	addl	%ebx, %edx		/* EDX = stack top */
+	leal	-0x40(%edx), %ebx
+	cmpl	%edx, %eax
+	jae	1f			/* buffer above the stack */
+	cmpl	%ebx, %ecx
+	jbe	1f			/* buffer below the stack */
+
+	/* Overlap: copy the 12-word interrupt frame to a scratch area. */
+	movw	%sp, %si
+	addw	$0x0e, %si		/* frame begins above our 7 pushes */
+	movw	%ss, %ax
+	movw	%ax, %ds
+	xorw	%ax, %ax
+	movw	%ax, %es
+	movw	$FDD_FRAME_SAVE, %di
+	movw	$12, %cx
+	rep	movsw
+	xorw	%ax, %ax
+	movw	%ax, %ds
+	movw	%ss, FDD_FRAME_SAVE + 24	/* old SS */
+	movw	%sp, %ax
+	addw	$0x0e, %ax
+	movw	%ax, FDD_FRAME_SAVE + 26	/* old SP */
+
+	/* Prefer a stack directly above the buffer. */
+	movzwl	FDD_FRAME_SAVE, %eax		/* buffer segment */
+	shll	$4, %eax
+	movzwl	FDD_FRAME_SAVE + 16, %ecx	/* buffer offset */
+	addl	%ecx, %eax
+	movzwl	FDD_FRAME_SAVE + 12, %ecx	/* byte count */
+	addl	%ecx, %eax
+	addl	$15, %eax
+	andl	$-16, %eax
+	cmpl	$0x9ef00, %eax
+	jbe	2f
+	/* No room above: place the stack below the buffer instead. */
+	movzwl	FDD_FRAME_SAVE, %eax
+	shll	$4, %eax
+	movzwl	FDD_FRAME_SAVE + 16, %ecx
+	addl	%ecx, %eax
+	andl	$-16, %eax
+	subl	$0x100, %eax
+	cmpl	$0x800, %eax
+	jb	3f
+2:
+	shrl	$4, %eax
+	cli
+	movw	%ax, %ss
+	movw	$0x0100, %sp
+	sti
+	movb	$1, FDD_XFER_MOVED
+	/* Reload the transfer registers from the saved frame. */
+	movw	FDD_FRAME_SAVE, %ax
+	movw	%ax, %es
+	movw	FDD_FRAME_SAVE + 12, %si	/* byte count */
+	movw	FDD_FRAME_SAVE + 10, %bx	/* CL=C, CH=N */
+	movw	FDD_FRAME_SAVE + 8, %dx		/* DH=H, DL=R */
+	movw	FDD_FRAME_SAVE + 16, %di	/* buffer offset */
+	movb	FDD_FRAME_SAVE + 14, %al	/* public unit */
+	movb	%al, FDD_XFER_UNIT
+	call	fdd_size_select
+	jmp	4f
+3:
+	/* Relocation impossible: keep the caller's stack. */
+	popw	%es
+	popw	%di
+	popw	%si
+	popw	%dx
+	popw	%cx
+	popw	%bx
+	popw	%ax
+	xorw	%ax, %ax
+	movw	%ax, %ds
+	jmp	4f
+1:
+	popw	%es
+	popw	%di
+	popw	%si
+	popw	%dx
+	popw	%cx
+	popw	%bx
+	popw	%ax
+4:
+	testb	$0x10, FDD_XFER_SEEK
+	jz	5f
+	movb	FDD_XFER_UNIT, %al
+	call	fdd_seek_track
+	jc	7f
+5:
+	testw	%si, %si
+	jz	6f
+	movb	FDD_XFER_UNIT, %al
+	call	fdd_write_one
+	jc	7f
+	cmpw	%cx, %si
+	jbe	6f
+	subw	%cx, %si
+
+	/* Advance CHS according to the selected physical format. */
+	incb	%dl
+	cmpb	%ah, %dl
+	jbe	4b
+	movb	$1, %dl
+	xorb	$1, %dh
+	testb	%dh, %dh
+	jnz	4b
+	incb	%bl
+	jmp	4b
+6:
+	jmp	8f
+7:
+	movb	$1, FDD_XFER_ERR
+8:
+	cmpb	$0, FDD_XFER_MOVED
+	je	9f
+	/* Put the frame back where the caller expects it. */
+	cli
+	movw	FDD_FRAME_SAVE + 24, %ax
+	movw	%ax, %ss
+	movw	FDD_FRAME_SAVE + 26, %sp
+	sti
+	movw	%ss, %ax
+	movw	%ax, %es
+	movw	%sp, %di
+	xorw	%ax, %ax
+	movw	%ax, %ds
+	movw	$FDD_FRAME_SAVE, %si
+	movw	$12, %cx
+	cld
+	rep	movsw
+	movb	$0, FDD_XFER_MOVED
+9:
+	cmpb	$0, FDD_XFER_ERR
+	jne	fdd_int1b_io_error
+	jmp	fdd_int1b_success
+
+
+
+/*
+ * Discard a result phase left behind by an earlier command.  Some loaders
+ * issue INT 1Bh INIT immediately after a transfer whose result was not fully
+ * drained, and a uPD765A rejects every command byte until the pending status
+ * bytes are read.  Only the result phase (RQM|DIO without NONDMA) is drained
+ * so sector data is never consumed.
+ */
+fdd_drain_results:
+	pushw	%ax
+	pushw	%cx
+	pushw	%dx
+	movw	$0x0010, %cx
+	movw	$FDC_MSR, %dx
+1:
+	inb	%dx, %al
+	andb	$0xe0, %al
+	cmpb	$0xc0, %al
+	jne	2f
+	movw	$FDC_FIFO, %dx
+	inb	%dx, %al
+	movw	$FDC_MSR, %dx
+	loop	1b
+2:
+	popw	%dx
+	popw	%cx
 	popw	%ax
 	ret
 

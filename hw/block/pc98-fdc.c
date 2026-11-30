@@ -121,6 +121,7 @@ typedef struct FDrive {
     uint8_t last_sect;        /* Nb sector per track    */
     uint8_t max_track;        /* Nb of tracks           */
     uint16_t bps;             /* Bytes per sector       */
+    uint16_t xfer_bps;        /* Bytes per sector asked for by the command */
     uint8_t ro;               /* Is read-only           */
     uint8_t media_changed;    /* Is media changed       */
     uint8_t media_rate;       /* Data rate of medium    */
@@ -378,6 +379,7 @@ static void fd_init(FDrive *drv)
     drv->last_sect = 0;
     drv->max_track = 0;
     drv->bps = 512;
+    drv->xfer_bps = 512;
     drv->ro = true;
     drv->media_changed = 1;
     drv->d88 = false;
@@ -449,16 +451,29 @@ static uint8_t fd_d88_last_r(BlockDriverState *bs, int tidx)
 
 /*
  * Position a D88 drive on (head, track) and select sector R=@sect.
- * Returns 1 if the cylinder changed, 0 if not, 5 if the track has no such
- * sector (the controller then reports No Data).
+ *
+ * D88 images can mix sector sizes between tracks (one layout keeps 16 x 256 bytes
+ * on track 0 and 1024-byte sectors elsewhere) and PC-88 derived loaders
+ * read the whole disk as one uniform byte stream, asking for N=3 even on
+ * the 256-byte track.  Therefore the track is treated as a byte stream of
+ * bdrv_d88_track_bytes() bytes and the *requested* sector size decides the
+ * geometry; the per-sector IDs are only used by READ ID.
+ *
+ * Returns 1 if the cylinder changed, 0 if not, 5 if the request lies past
+ * the recorded bytes of the track (the controller reports No Data).
  */
 static int fd_d88_seek(FDrive *drv, uint8_t head, uint8_t track, uint8_t sect)
 {
     BlockDriverState *bs = fd_d88_bs(drv);
-    D88SectorInfo info;
     int tidx = track * drv->d88_heads + (drv->d88_heads == 2 ? head : 0);
-    int ret = 0;
-    int idx;
+    int bytes, bps, n_sect, ret = 0;
+
+    bytes = bdrv_d88_track_bytes(bs, tidx);
+    bps = drv->xfer_bps ? drv->xfer_bps : 512;
+    if (bytes <= 0) {
+        return 5;
+    }
+    n_sect = bytes / bps;
 
     if (drv->track != track) {
         drv->media_changed = 0;
@@ -468,46 +483,28 @@ static int fd_d88_seek(FDrive *drv, uint8_t head, uint8_t track, uint8_t sect)
     drv->track = track;
     drv->sect = sect;
     drv->d88_tidx = tidx;
-    drv->last_sect = fd_d88_last_r(bs, tidx);
+    drv->last_sect = n_sect > 0 ? n_sect : 1;
 
-    idx = bdrv_d88_find_sector(bs, tidx, track, head, sect);
-    if (idx >= 0 &&
-        (bdrv_d88_sector_info(bs, tidx, idx, &info) < 0 ||
-         info.size > PC98_FDC_FIFO_LEN)) {
-        /* sectors larger than the controller buffer cannot be read */
-        idx = -1;
-    }
-    drv->d88_idx = idx;
-    if (idx < 0) {
+    /* Sector IDs are only needed to answer READ ID. */
+    drv->d88_idx = bdrv_d88_find_sector(bs, tidx, track, head, sect);
+
+    if (sect < 1 || n_sect < 1 || sect > n_sect ||
+        (uint32_t)(sect - 1) * bps >= (uint32_t)bytes) {
         return 5;
     }
-    drv->bps = info.size;
+    drv->bps = bps;
     return ret;
 }
 
 /*
- * Total size of @count consecutive sectors R=@first_r.. on (head, track) of
- * a D88 drive.  Missing sectors count as the size of the current sector.
+ * Total size of @count consecutive sectors R=@first_r.. of a D88 track.
+ * The track is a uniform byte stream, so every sector has the size the
+ * command asked for.
  */
 static uint32_t fd_d88_span_len(FDrive *drv, uint8_t head, uint8_t track,
                                 int first_r, int count)
 {
-    BlockDriverState *bs = fd_d88_bs(drv);
-    int tidx = track * drv->d88_heads + (drv->d88_heads == 2 ? head : 0);
-    D88SectorInfo info;
-    uint32_t len = 0;
-    int i, idx;
-
-    for (i = 0; i < count; i++) {
-        idx = bdrv_d88_find_sector(bs, tidx, track, head, first_r + i);
-        if (idx >= 0 && bdrv_d88_sector_info(bs, tidx, idx, &info) == 0 &&
-            info.size <= PC98_FDC_FIFO_LEN) {
-            len += info.size;
-        } else {
-            len += fd_bps(drv);
-        }
-    }
-    return len;
+    return (uint32_t)count * fd_bps(drv);
 }
 
 /* Read the current sector of the drive into @buf */
@@ -515,13 +512,37 @@ static int fd_read_sector(FDrive *drv, void *buf)
 {
     if (drv->d88) {
         BlockDriverState *bs = fd_d88_bs(drv);
-        D88SectorInfo info;
+        int64_t slot, off;
+        int bps = fd_bps(drv), bytes;
+        int ret;
 
-        if (!bs || drv->d88_idx < 0 ||
-            bdrv_d88_sector_info(bs, drv->d88_tidx, drv->d88_idx, &info) < 0) {
+        if (!bs) {
             return -EIO;
         }
-        return blk_pread(drv->blk, info.voffset, info.size, buf, 0);
+        bytes = bdrv_d88_track_bytes(bs, drv->d88_tidx);
+        /*
+         * bdrv_d88_sector_info() returns an absolute (slot based) offset;
+         * the first sector of the track therefore starts at the slot base.
+         */
+        {
+            D88SectorInfo info0;
+            if (bdrv_d88_sector_info(bs, drv->d88_tidx, 0, &info0) < 0) {
+                slot = 0;
+            } else {
+                slot = info0.voffset;
+            }
+        }
+        off = slot + (int64_t)(drv->sect - 1) * bps;
+        if (bytes <= 0 || off + bps > slot + bytes) {
+            memset(buf, 0, bps);
+            return 0;
+        }
+        ret = blk_pread(drv->blk, off, bps, buf, 0);
+        if (ret < 0) {
+            memset(buf, 0, bps);
+            return 0;
+        }
+        return ret;
     }
     return blk_pread(drv->blk, fd_offset(drv), fd_bps(drv), buf, 0);
 }
@@ -1880,6 +1901,13 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
     kt = fdctrl->fifo[2];
     kh = fdctrl->fifo[3];
     ks = fdctrl->fifo[4];
+    /*
+     * D88 tracks are exposed as a byte stream: the sector size the command
+     * asks for (N) defines the geometry, even when the track was recorded
+     * with a different one (a loader reads its 16 x 256-byte track 0 with N=3).
+     */
+    cur_drv->xfer_bps = (fdctrl->fifo[5] > 7) ? 16384 :
+                        (128 << fdctrl->fifo[5]);
     FLOPPY_DPRINTF("Start transfer at %d %d %02x %02x (%d)\n",
                    GET_CUR_DRV(fdctrl), kh, kt, ks,
                    fd_sector_calc(kh, kt, ks, cur_drv->last_sect,
@@ -1918,17 +1946,6 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
         return;
     default:
         break;
-    }
-
-    /* D88: the ID's size code has to match the recorded sector */
-    if (cur_drv->d88 && fdctrl->fifo[5] != 0 &&
-        (128U << (fdctrl->fifo[5] > 7 ? 7 : fdctrl->fifo[5])) !=
-        cur_drv->bps) {
-        fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, FD_SR1_ND, 0x00);
-        fdctrl->fifo[3] = kt;
-        fdctrl->fifo[4] = kh;
-        fdctrl->fifo[5] = ks;
-        return;
     }
 
     /* Check the data rate. If the programmed data rate does not match
