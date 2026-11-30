@@ -2935,37 +2935,37 @@ fdd_boot:
 	call	fdd_read_one
 	jnc	fdd_boot_144m
 
-	/* AL=90h covers both 8x1024 and 15x512 1-MiB-interface media. */
+	/*
+	 * 1-MiB interface.  READ ID reports the medium's real sector size,
+	 * so 2HD (1024), 2DD (512) and the PC-88-style 256-byte tracks used
+	 * by PC-88 ports all boot from the same probe.  The old N=2
+	 * trick cannot be used with D88 images, where the FDC rejects a
+	 * size code that does not match the recorded sector.
+	 */
 	movb	$0x90, %al
 	call	fdd_initialize
 	jc	fdd_boot_failed
-	movw	$0x1fc0, %ax
-	movw	%ax, %es
-	xorw	%di, %di
-	xorw	%bx, %bx
-	movb	$2, %bh
-	movw	$0x0001, %dx
-	movw	$512, %cx
-	movw	%cx, %si		/* bytes to store */
-	movb	$15, %ah
-	call	fdd_read_one
+	call	fdd_read_id		/* CH=N, CL=C, DH=H, DL=R */
 	jc	fdd_boot_failed
-	cmpb	$3, %al
-	jne	fdd_boot_12m_loaded
 
-	/* Native 1.2 MiB: reload the complete 1024-byte physical sector. */
-	movb	$0x90, %al
-	call	fdd_initialize
-	jc	fdd_boot_failed
+	movb	%ch, %ah		/* AH = N */
+	movw	$128, %cx
+	movb	%ah, %bl
+7:
+	testb	%bl, %bl
+	jz	8f
+	shlw	$1, %cx
+	decb	%bl
+	jmp	7b
+8:
+	movb	%ah, %bh		/* BH = N, BL = C = 0 */
+	xorw	%dx, %dx
+	incb	%dl			/* DH = H = 0, DL = R = 1 */
 	movw	$0x1fc0, %ax
 	movw	%ax, %es
 	xorw	%di, %di
-	xorw	%bx, %bx
-	movb	$3, %bh
-	movw	$0x0001, %dx
-	movw	$1024, %cx
 	movw	%cx, %si		/* bytes to store */
-	movb	$8, %ah
+	movw	$0x0090, %ax		/* unit 0, 1-MiB interface */
 	call	fdd_read_one
 	jc	fdd_boot_failed
 

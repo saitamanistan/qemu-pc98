@@ -51,6 +51,8 @@
 #include "hw/core/qdev-properties-system.h"
 #include "migration/vmstate.h"
 #include "hw/block/block.h"
+#include "block/d88.h"
+#include "block/nfd.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
 #include "system/system.h"
@@ -123,6 +125,17 @@ typedef struct FDrive {
     uint8_t media_changed;    /* Is media changed       */
     uint8_t media_rate;       /* Data rate of medium    */
     bool media_validated;     /* Have we validated the media? */
+
+    /*
+     * D88 image: the real track layout (sector IDs, sizes, counts) comes
+     * from the block driver instead of a fixed geometry.  Not migrated;
+     * rebuilt on revalidate.
+     */
+    bool d88;
+    uint8_t d88_heads;        /* 1 or 2 */
+    int d88_tidx;             /* D88 track index of the current track */
+    int d88_idx;              /* current sector in the track, -1 = none */
+    int d88_rot;              /* READ ID rotational position */
 } FDrive;
 
 struct FDCtrl {
@@ -155,6 +168,8 @@ struct FDCtrl {
     int32_t fifo_size;
     uint32_t data_pos;
     uint32_t data_len;
+    /* data_pos at which the current sector started (variable sector sizes) */
+    uint32_t sec_base;
     uint8_t data_state;
     uint8_t data_dir;
     uint8_t eot; /* last wanted sector */
@@ -365,6 +380,9 @@ static void fd_init(FDrive *drv)
     drv->bps = 512;
     drv->ro = true;
     drv->media_changed = 1;
+    drv->d88 = false;
+    drv->d88_idx = -1;
+    drv->d88_rot = 0;
 }
 
 #define NUM_SIDES(drv) ((drv)->flags & FDISK_DBL_SIDES ? 2 : 1)
@@ -394,6 +412,120 @@ static int fd_offset(FDrive *drv)
     return fd_sector(drv) * fd_bps(drv);
 }
 
+/* Sector size code N (size = 128 << N) for a sector size in bytes */
+static uint8_t fd_size_code(unsigned int bps)
+{
+    uint8_t n = 0;
+
+    while ((128u << n) < bps && n < 7) {
+        n++;
+    }
+    return n;
+}
+
+static BlockDriverState *fd_d88_bs(FDrive *drv)
+{
+    if (!drv->d88 || !drv->blk || !blk_is_inserted(drv->blk)) {
+        return NULL;
+    }
+    return blk_bs(drv->blk);
+}
+
+/* Highest sector number R recorded in a D88 track (0 if none) */
+static uint8_t fd_d88_last_r(BlockDriverState *bs, int tidx)
+{
+    D88SectorInfo info;
+    int i, n = bdrv_d88_track_sectors(bs, tidx);
+    uint8_t max_r = 0;
+
+    for (i = 0; i < n; i++) {
+        if (bdrv_d88_sector_info(bs, tidx, i, &info) == 0 &&
+            info.size <= PC98_FDC_FIFO_LEN && info.r > max_r) {
+            max_r = info.r;
+        }
+    }
+    return max_r;
+}
+
+/*
+ * Position a D88 drive on (head, track) and select sector R=@sect.
+ * Returns 1 if the cylinder changed, 0 if not, 5 if the track has no such
+ * sector (the controller then reports No Data).
+ */
+static int fd_d88_seek(FDrive *drv, uint8_t head, uint8_t track, uint8_t sect)
+{
+    BlockDriverState *bs = fd_d88_bs(drv);
+    D88SectorInfo info;
+    int tidx = track * drv->d88_heads + (drv->d88_heads == 2 ? head : 0);
+    int ret = 0;
+    int idx;
+
+    if (drv->track != track) {
+        drv->media_changed = 0;
+        ret = 1;
+    }
+    drv->head = head;
+    drv->track = track;
+    drv->sect = sect;
+    drv->d88_tidx = tidx;
+    drv->last_sect = fd_d88_last_r(bs, tidx);
+
+    idx = bdrv_d88_find_sector(bs, tidx, track, head, sect);
+    if (idx >= 0 &&
+        (bdrv_d88_sector_info(bs, tidx, idx, &info) < 0 ||
+         info.size > PC98_FDC_FIFO_LEN)) {
+        /* sectors larger than the controller buffer cannot be read */
+        idx = -1;
+    }
+    drv->d88_idx = idx;
+    if (idx < 0) {
+        return 5;
+    }
+    drv->bps = info.size;
+    return ret;
+}
+
+/*
+ * Total size of @count consecutive sectors R=@first_r.. on (head, track) of
+ * a D88 drive.  Missing sectors count as the size of the current sector.
+ */
+static uint32_t fd_d88_span_len(FDrive *drv, uint8_t head, uint8_t track,
+                                int first_r, int count)
+{
+    BlockDriverState *bs = fd_d88_bs(drv);
+    int tidx = track * drv->d88_heads + (drv->d88_heads == 2 ? head : 0);
+    D88SectorInfo info;
+    uint32_t len = 0;
+    int i, idx;
+
+    for (i = 0; i < count; i++) {
+        idx = bdrv_d88_find_sector(bs, tidx, track, head, first_r + i);
+        if (idx >= 0 && bdrv_d88_sector_info(bs, tidx, idx, &info) == 0 &&
+            info.size <= PC98_FDC_FIFO_LEN) {
+            len += info.size;
+        } else {
+            len += fd_bps(drv);
+        }
+    }
+    return len;
+}
+
+/* Read the current sector of the drive into @buf */
+static int fd_read_sector(FDrive *drv, void *buf)
+{
+    if (drv->d88) {
+        BlockDriverState *bs = fd_d88_bs(drv);
+        D88SectorInfo info;
+
+        if (!bs || drv->d88_idx < 0 ||
+            bdrv_d88_sector_info(bs, drv->d88_tidx, drv->d88_idx, &info) < 0) {
+            return -EIO;
+        }
+        return blk_pread(drv->blk, info.voffset, info.size, buf, 0);
+    }
+    return blk_pread(drv->blk, fd_offset(drv), fd_bps(drv), buf, 0);
+}
+
 /*
  * Seek to a new position:
  * returns 0 if already on right track
@@ -407,6 +539,14 @@ static int fd_seek(FDrive *drv, uint8_t head, uint8_t track, uint8_t sect,
 {
     uint32_t sector;
     int ret;
+
+    if (drv->d88) {
+        if (track > drv->max_track ||
+            (head != 0 && (drv->flags & FDISK_DBL_SIDES) == 0)) {
+            return 2;
+        }
+        return fd_d88_seek(drv, head, track, sect);
+    }
 
     if (track > drv->max_track ||
         (head != 0 && (drv->flags & FDISK_DBL_SIDES) == 0)) {
@@ -480,6 +620,56 @@ static int pick_geometry(FDrive *drv)
         drv->drive == FLOPPY_DRIVE_TYPE_NONE)
     {
         return -1;
+    }
+
+    /*
+     * D88 images carry their own track layout: no table lookup, the FDC
+     * follows the sector map of the image (mixed sector sizes included).
+     */
+    drv->d88 = false;
+    if (bdrv_is_pc98_floppy(blk_bs(blk))) {
+        D88Geometry geo;
+        BlockDriverState *bs = blk_bs(blk);
+        D88SectorInfo info;
+        int t;
+
+        if (bdrv_d88_get_geometry(bs, &geo) == 0) {
+            drv->d88 = true;
+            drv->d88_heads = geo.heads;
+            drv->d88_rot = 0;
+            if (geo.heads == 2) {
+                drv->flags |= FDISK_DBL_SIDES;
+            } else {
+                drv->flags &= ~FDISK_DBL_SIDES;
+            }
+            drv->max_track = geo.cylinders - 1;
+            /*
+             * The PC-98 floppy interface has no data rate register (the
+             * drive handles the rate itself), so the rate check against
+             * the always-zero DSR must pass for every D88 media type.
+             */
+            drv->media_rate = FDRIVE_RATE_500K;
+            if (geo.media == 0x20) {
+                drv->disk = FLOPPY_DRIVE_TYPE_144;  /* 2HD */
+            } else {
+                drv->disk = FLOPPY_DRIVE_TYPE_120;  /* 2D/2DD/1D/1DD */
+            }
+            /* initial geometry from the first recorded track */
+            drv->last_sect = 0;
+            drv->bps = 512;
+            drv->d88_idx = -1;
+            for (t = 0; t < geo.cylinders * geo.heads; t++) {
+                if (bdrv_d88_track_sectors(bs, t) > 0) {
+                    drv->d88_tidx = t;
+                    drv->last_sect = fd_d88_last_r(bs, t);
+                    if (bdrv_d88_sector_info(bs, t, 0, &info) == 0) {
+                        drv->bps = info.size;
+                    }
+                    break;
+                }
+            }
+            return 0;
+        }
     }
 
     /* We need to determine the likely geometry of the inserted medium.
@@ -578,6 +768,7 @@ static void fd_revalidate(FDrive *drv)
         if (!blk_is_inserted(drv->blk)) {
             FLOPPY_DPRINTF("No disk in drive\n");
             drv->disk = FLOPPY_DRIVE_TYPE_NONE;
+            drv->d88 = false;
             fd_empty_seek_hack(drv);
         } else if (!drv->media_validated) {
             rc = pick_geometry(drv);
@@ -1542,6 +1733,7 @@ static void fdctrl_to_command_phase(FDCtrl *fdctrl)
     fdctrl->phase = FD_PHASE_COMMAND;
     fdctrl->data_dir = FD_DIR_WRITE;
     fdctrl->data_pos = 0;
+    fdctrl->sec_base = 0;
     fdctrl->data_len = 1; /* Accept command byte, adjust for params later */
     fdctrl->msr &= ~(FD_MSR_CMDBUSY | FD_MSR_DIO |
                      FD_MSR_DRV0BUSY | FD_MSR_DRV1BUSY |
@@ -1557,6 +1749,7 @@ static void fdctrl_to_result_phase(FDCtrl *fdctrl, int fifo_len)
     fdctrl->data_dir = FD_DIR_READ;
     fdctrl->data_len = fifo_len;
     fdctrl->data_pos = 0;
+    fdctrl->sec_base = 0;
     fdctrl->msr |= FD_MSR_CMDBUSY | FD_MSR_RQM | FD_MSR_DIO;
     if (fdctrl->pc98) {
         /*
@@ -1649,7 +1842,7 @@ static void fdctrl_stop_transfer(FDCtrl *fdctrl, uint8_t status0,
     fdctrl->fifo[3] = cur_drv->track;
     fdctrl->fifo[4] = cur_drv->head;
     fdctrl->fifo[5] = cur_drv->sect;
-    fdctrl->fifo[6] = fd_bps(cur_drv) == 1024 ? 3 : FD_SECTOR_SC;
+    fdctrl->fifo[6] = fd_size_code(fd_bps(cur_drv));
     fdctrl->data_dir = FD_DIR_READ;
     if (fdctrl->dma_chann != -1 && !(fdctrl->msr & FD_MSR_NONDMA)) {
         IsaDmaClass *k = ISADMA_GET_CLASS(fdctrl->dma);
@@ -1716,8 +1909,26 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
     case 1:
         fdctrl->status0 |= FD_SR0_SEEK;
         break;
+    case 5:
+        /* D88: no such sector on this track */
+        fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, FD_SR1_ND, 0x00);
+        fdctrl->fifo[3] = kt;
+        fdctrl->fifo[4] = kh;
+        fdctrl->fifo[5] = ks;
+        return;
     default:
         break;
+    }
+
+    /* D88: the ID's size code has to match the recorded sector */
+    if (cur_drv->d88 && fdctrl->fifo[5] != 0 &&
+        (128U << (fdctrl->fifo[5] > 7 ? 7 : fdctrl->fifo[5])) !=
+        cur_drv->bps) {
+        fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, FD_SR1_ND, 0x00);
+        fdctrl->fifo[3] = kt;
+        fdctrl->fifo[4] = kh;
+        fdctrl->fifo[5] = ks;
+        return;
     }
 
     /* Check the data rate. If the programmed data rate does not match
@@ -1735,6 +1946,7 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
     /* Set the FIFO state */
     fdctrl->data_dir = direction;
     fdctrl->data_pos = 0;
+    fdctrl->sec_base = 0;
     assert(fdctrl->msr & FD_MSR_CMDBUSY);
     if (fdctrl->fifo[0] & 0x80)
         fdctrl->data_state |= FD_STATE_MULTI;
@@ -1744,6 +1956,8 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
         fdctrl->data_len = fdctrl->fifo[8];
     } else {
         int tmp;
+        int n_sectors;
+        bool pio_one;
         fdctrl->data_len = 128 << (fdctrl->fifo[5] > 7 ? 7 : fdctrl->fifo[5]);
         tmp = (fdctrl->fifo[6] - ks + 1);
         if (fdctrl->pc98 && pc98fdc_dma_mode(fdctrl) && tmp <= 0) {
@@ -1766,6 +1980,8 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
             fdctrl->fifo[5] = ks;
             return;
         }
+        n_sectors = tmp;
+        pio_one = fdctrl->pc98 && !pc98fdc_dma_mode(fdctrl);
         /*
          * PC-98 BIOS-style polled PIO issues a non-MT command with EOT set
          * to the physical end of the track, but consumes one sector per
@@ -1778,7 +1994,18 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
         } else if (fdctrl->fifo[0] & 0x80) {
             tmp += fdctrl->fifo[6];
         }
-        fdctrl->data_len *= tmp;
+        if (cur_drv->d88) {
+            /* sectors differ in size: add up the real ones */
+            int n_this = pio_one ? 1 : n_sectors;
+
+            fdctrl->data_len = fd_d88_span_len(cur_drv, kh, kt, ks, n_this);
+            if (!pio_one && (fdctrl->fifo[0] & 0x80)) {
+                fdctrl->data_len += fd_d88_span_len(cur_drv, 1, kt, 1,
+                                                    fdctrl->fifo[6]);
+            }
+        } else {
+            fdctrl->data_len *= tmp;
+        }
     }
     fdctrl->eot = fdctrl->fifo[6];
     if ((fdctrl->dor & FD_DOR_DMAEN) &&
@@ -1854,7 +2081,7 @@ static int pc98fdc_transfer_handler(void *opaque, int nchan, int dma_pos, int dm
         len = 0;
         goto transfer_error;
     }
-    rel_pos = fdctrl->data_pos % fd_bps(cur_drv);
+    rel_pos = fdctrl->data_pos - fdctrl->sec_base;
     for (start_pos = fdctrl->data_pos; fdctrl->data_pos < dma_len;) {
         len = dma_len - fdctrl->data_pos;
         if (len + rel_pos > fd_bps(cur_drv))
@@ -1867,8 +2094,7 @@ static int pc98fdc_transfer_handler(void *opaque, int nchan, int dma_pos, int dm
         if (fdctrl->data_dir != FD_DIR_WRITE ||
             len < fd_bps(cur_drv) || rel_pos != 0) {
             /* READ & SCAN commands and realign to a sector for WRITE */
-            if (blk_pread(cur_drv->blk, fd_offset(cur_drv), fd_bps(cur_drv),
-                          fdctrl->fifo, 0) < 0) {
+            if (fd_read_sector(cur_drv, fdctrl->fifo) < 0) {
                 FLOPPY_DPRINTF("Floppy: error getting sector %d\n",
                                fd_sector(cur_drv));
                 /* Sure, image size is too small... */
@@ -1927,11 +2153,13 @@ static int pc98fdc_transfer_handler(void *opaque, int nchan, int dma_pos, int dm
             break;
         }
         fdctrl->data_pos += len;
-        rel_pos = fdctrl->data_pos % fd_bps(cur_drv);
-        if (rel_pos == 0) {
+        rel_pos = fdctrl->data_pos - fdctrl->sec_base;
+        if (rel_pos >= fd_bps(cur_drv)) {
             /* Seek to next sector */
             if (!fdctrl_seek_to_next_sect(fdctrl, cur_drv))
                 break;
+            fdctrl->sec_base = fdctrl->data_pos;
+            rel_pos = 0;
         }
     }
  end_transfer:
@@ -1966,22 +2194,23 @@ static uint32_t fdctrl_read_data(FDCtrl *fdctrl)
     /* If data_len spans multiple sectors, the current position in the FIFO
      * wraps around while fdctrl->data_pos is the real position in the whole
      * request. */
-    pos = fdctrl->data_pos;
-    pos %= fd_bps(cur_drv);
+    pos = fdctrl->data_pos - fdctrl->sec_base;
 
     switch (fdctrl->phase) {
     case FD_PHASE_EXECUTION:
         assert(fdctrl->msr & FD_MSR_NONDMA);
+        if (fdctrl->data_pos != 0 && pos >= fd_bps(cur_drv)) {
+            /* the previous sector has been read out completely */
+            if (!fdctrl_seek_to_next_sect(fdctrl, cur_drv)) {
+                FLOPPY_DPRINTF("error seeking to next sector %d\n",
+                               fd_sector(cur_drv));
+                return 0;
+            }
+            fdctrl->sec_base = fdctrl->data_pos;
+            pos = 0;
+        }
         if (pos == 0) {
-            if (fdctrl->data_pos != 0)
-                if (!fdctrl_seek_to_next_sect(fdctrl, cur_drv)) {
-                    FLOPPY_DPRINTF("error seeking to next sector %d\n",
-                                   fd_sector(cur_drv));
-                    return 0;
-                }
-            if (blk_pread(cur_drv->blk, fd_offset(cur_drv), fd_bps(cur_drv),
-                          fdctrl->fifo, 0)
-                < 0) {
+            if (fd_read_sector(cur_drv, fdctrl->fifo) < 0) {
                 FLOPPY_DPRINTF("error getting sector %d\n",
                                fd_sector(cur_drv));
                 /* Sure, image size is too small... */
@@ -2687,12 +2916,41 @@ static void fdctrl_result_timer(void *opaque)
 {
     FDCtrl *fdctrl = opaque;
     FDrive *cur_drv = get_cur_drv(fdctrl);
+    D88SectorInfo d88_info;
+    bool d88_id = false;
 
-    /* Pretend we are spinning.
-     * This is needed for Coherent, which uses READ ID to check for
-     * sector interleaving.
-     */
-    if (cur_drv->last_sect != 0) {
+    if (cur_drv->d88) {
+        /*
+         * Walk the sector IDs of the track in recorded (rotational) order;
+         * what READ ID returns is the ID as written, which can differ from
+         * the head position and from the sector size of the neighbours.
+         */
+        BlockDriverState *bs = fd_d88_bs(cur_drv);
+        int tidx = cur_drv->track * cur_drv->d88_heads +
+                   (cur_drv->d88_heads == 2 ? cur_drv->head : 0);
+        int n = bdrv_d88_track_sectors(bs, tidx);
+
+        cur_drv->d88_tidx = tidx;
+        cur_drv->last_sect = fd_d88_last_r(bs, tidx);
+        if (n <= 0) {
+            cur_drv->d88_idx = -1;
+            fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, FD_SR1_ND, 0x00);
+            return;
+        }
+        cur_drv->d88_rot = (cur_drv->d88_rot + 1) % n;
+        if (bdrv_d88_sector_info(bs, tidx, cur_drv->d88_rot, &d88_info) == 0) {
+            cur_drv->d88_idx = cur_drv->d88_rot;
+            cur_drv->sect = d88_info.r;
+            if (d88_info.size <= PC98_FDC_FIFO_LEN) {
+                cur_drv->bps = d88_info.size;
+            }
+            d88_id = true;
+        }
+    } else if (cur_drv->last_sect != 0) {
+        /* Pretend we are spinning.
+         * This is needed for Coherent, which uses READ ID to check for
+         * sector interleaving.
+         */
         cur_drv->sect = (cur_drv->sect % cur_drv->last_sect) + 1;
     }
     /* READ_ID can't automatically succeed! */
@@ -2702,6 +2960,12 @@ static void fdctrl_result_timer(void *opaque)
         fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, FD_SR1_MA, 0x00);
     } else {
         fdctrl_stop_transfer(fdctrl, 0x00, 0x00, 0x00);
+        if (d88_id) {
+            fdctrl->fifo[3] = d88_info.c;
+            fdctrl->fifo[4] = d88_info.h;
+            fdctrl->fifo[5] = d88_info.r;
+            fdctrl->fifo[6] = d88_info.n;
+        }
     }
 }
 
