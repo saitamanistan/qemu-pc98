@@ -1218,6 +1218,49 @@ static void test_pc98_fdc_d88_mixed_dma_read(void)
     g_assert_cmpint(g_remove(image), ==, 0);
 }
 
+/* A 256-byte track read from R=1 with a larger N slices the track bytes */
+static void test_pc98_fdc_d88_stream_fallback_read(void)
+{
+    g_autofree char *image = NULL;
+    D88TestSector secs[16];
+    D88TestTrack tracks[1];
+    uint8_t expected[1024];
+    uint8_t result[7];
+    QTestState *qts;
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        secs[i] = (D88TestSector){ 0, 0, i + 1, 1 };
+    }
+    tracks[0] = (D88TestTrack){ 0, 16, secs };
+    image = pc98_d88_create(0x10, tracks, 1);
+
+    for (i = 0; i < 4; i++) {
+        d88_test_expect(expected + i * 256, 0, i, 256);
+    }
+
+    qts = qtest_initf(
+        "-machine pc9801 -nodefaults -display none "
+        "-drive if=floppy,unit=0,format=d88,file=%s", image);
+    qtest_outb(qts, PC98_FDC_CTRL,
+               PC98_FDC_CTRL_MOTOR | PC98_FDC_CTRL_NRESET);
+
+    /* Ys-style access: 16 x 256-byte track 0 read with N=3 from R=1 */
+    pc98_fdc_send_read(qts, 0, 0, 1, 3, 16);
+    for (i = 0; i < 1024; i++) {
+        g_assert_cmphex(qtest_inb(qts, PC98_FDC_FIFO), ==, expected[i]);
+    }
+    pc98_fdc_read_result(qts, result);
+    g_assert_cmphex(result[0] & 0xc0, ==, 0x00);
+    g_assert_cmphex(result[3], ==, 0);
+    g_assert_cmphex(result[4], ==, 0);
+    g_assert_cmphex(result[5], ==, 1);
+    g_assert_cmphex(result[6], ==, 3);
+
+    qtest_quit(qts);
+    g_assert_cmpint(g_remove(image), ==, 0);
+}
+
 /* 2DD with 16 x 256 bytes on every track, like many PC-98 game disks */
 static void test_pc98_fdc_d88_2dd_256_pio_read(void)
 {
@@ -2298,6 +2341,8 @@ int main(int argc, char **argv)
                    test_pc98_fdc_d88_read_id);
     qtest_add_func("/pc98/fdc/d88/mixed-dma-read",
                    test_pc98_fdc_d88_mixed_dma_read);
+    qtest_add_func("/pc98/fdc/d88/stream-fallback-read",
+                   test_pc98_fdc_d88_stream_fallback_read);
     qtest_add_func("/pc98/fdc/d88/2dd-256-pio-read",
                    test_pc98_fdc_d88_2dd_256_pio_read);
     qtest_add_func("/pc98/keyboard/status",
