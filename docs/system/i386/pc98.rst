@@ -147,6 +147,71 @@ is removed and the full 15--16 MiB range becomes ordinary RAM.  With
 the same VRAM is also visible through the 32-bit hardware alias at
 ``0xfff00000`` through ``0xfff7ffff``.
 
+Keyboard
+--------
+
+The keyboard is a PC-98 8251-style serial keyboard, so the guest sees PC-98
+scan codes and the BIOS key-data format rather than AT or USB codes.  On a
+Japanese 106/109-key host keyboard the Japanese-specific keys are translated
+to their PC-98 counterparts:
+
+* Henkan (変換): AT set-1 ``0x79`` to XFER (``0x35``).
+* Muhenkan (無変換): AT set-1 ``0x7b`` to NFER (``0x51``).
+* Hankaku/Zenkaku (半角/全角): AT set-1 ``0x29``, or ``0x76`` on hosts that
+  report the Linux ``KEY_ZENKAKUHANKAKU`` code, to XFER (``0x35``).
+* Katakana/Hiragana (カタカナ/ひらがな): AT set-1 ``0x70`` to KANA (``0x72``).
+
+The compatibility BIOS follows the original PC-98 firmware behaviour for
+these keys.  Modifier-only make codes (SHIFT, GRPH, KANA, CAPS, CTRL) update
+the shift-state byte but are not queued into the keyboard buffer, Shift is
+resolved through the JIS shifted table (``Shift+^`` yields a backquote,
+``Shift+@`` yields a tilde and ``Shift+0`` stays ``0``), and ``Ctrl+XFER`` is
+encoded as ``0xB500`` so Japanese FEP drivers such as NECAI toggle the input
+mode with Ctrl+Henkan or Ctrl+Hankaku/Zenkaku.  In NECAI the Kana key acts as
+the usual kana/alphanumeric toggle.
+
+On Windows a Japanese IME normally consumes Hankaku/Zenkaku before QEMU sees
+it, so either disable the IME or use Ctrl+Henkan.  The HMP ``sendkey``
+command has no ``zenkakuhankaku`` key name; ``grave_accent`` (AT set-1
+``0x29``) selects the same key and ``katakanahiragana`` selects the Kana key.
+
+Host keyboards that are not PC-98 JIS layouts do not have the same key
+positions.  The keyboard device uses the character the host layout produced
+(the keysym) and searches the PC-98 JIS tables for a key and shift level that
+produce it, inserting a Shift make/break only when the two differ.  A US
+keyboard therefore types ``=``, ``+`` and ``@`` (``Shift+2``) on the keys
+their caps show, a UK or German layout follows its own symbols, and no
+per-layout setting or table is needed.  Characters that do not exist in JIS
+keep the physical-key fallback.
+
+Ctrl combinations stay physical, because the firmware expects PC-98 scan
+codes there.  Ctrl plus the top-left key (``0x29``) is therefore
+``Ctrl+XFER`` on every layout, which toggles Japanese input in FEPs such as
+NECAI, and Ctrl+letter shortcuts keep working.  Ordinary typing uses the
+layout-aware mapping, and space performs the conversion, so a keyboard
+without a dedicated XFER or right Alt key needs no extra binding.
+
+Japanese FEPs such as NECAI draw their input-mode indicator on the last text
+row, which hardware keeps in the second text page at ``1F00h``.  The
+compatibility BIOS splits the text display into a 24-row main partition and a
+one-row status partition at that address, both at POST and on every text mode
+change, so the indicator is visible while applications keep a 24-row work
+area.  NECAI leaves its resident label (``R全かな @``) at the left of the
+status row after the FEP is switched off and clears only the mode indicators
+to the right.  QEMU therefore treats a row with no content beyond that label
+as inactive and falls back to the first page's last row, which keeps the
+command processor's key indicators (``C1``, ``INS``, ``REP`` and so on)
+visible while the FEP is off.
+
+NECAI also clears the indicators while Ctrl is held.  QEMU tracks whether
+Ctrl+XFER has enabled the FEP: with the FEP on, the label-only row stays
+selected so pressing Ctrl does not flip the bottom row to the page-0 key
+indicators; with the FEP off, Ctrl alone still shows those indicators and
+never leaves the stale label behind.  A Ctrl+XFER toggle keeps the previous
+row until Ctrl is released, when the new state becomes visible.  The
+keyboard device also ignores host key-repeat events for Ctrl, so holding it
+sends one make/break pair instead of repeatedly redrawing the status row.
+
 Disks
 -----
 

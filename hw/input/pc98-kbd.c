@@ -33,9 +33,20 @@
 #include "hw/core/irq.h"
 #include "hw/isa/isa.h"
 #include "hw/input/pc98-kbd.h"
+#include "hw/input/pc98-kbd-keymap.h"
 #include "system/ioport.h"
 #include "ui/input.h"
 #include "migration/vmstate.h"
+
+bool pc98_kbd_fep_active;
+bool pc98_kbd_ctrl_xfer;
+
+/*
+ * Alt has no PC-98 counterpart.  Track it so Alt + the top-left key can
+ * stand in for the physical XFER key on host keyboards that do not have a
+ * conversion key; Ctrl + the same key remains the FEP mode switch.
+ */
+static bool pc98_kbd_alt_down;
 
 #define KBD_FIFO_SIZE      256
 
@@ -79,9 +90,12 @@ enum {
  * Translation from AT set-1 scan codes to PC-98 key codes.  Both code sets
  * are fixed properties of their respective keyboards, so this table is just
  * the correspondence between the same physical keys.  Entries with no PC-98
- * equivalent hold 0xff.  A second table covers the 0xE0-prefixed (extended)
- * set-1 codes: cursor keys, the right-hand modifiers and the Japanese
- * conversion keys.
+ * equivalent hold 0xff.  Japanese 106/109 keys map directly to their PC-98
+ * counterparts: Hankaku/Zenkaku (0x29 / 0x76) and Henkan (0x79) -> XFER
+ * (0x35), Muhenkan (0x7b) -> NFER (0x51), and Katakana/Hiragana (0x70) ->
+ * KANA (0x72).  A second table covers the 0xE0-prefixed (extended) set-1
+ * codes: cursor keys, the right-hand modifiers and the Japanese conversion
+ * keys.
  */
 static const uint8_t at_set1_to_pc98[128] = {
     0xff, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
@@ -89,7 +103,7 @@ static const uint8_t at_set1_to_pc98[128] = {
     0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
     0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x74, 0x1d, 0x1e,
     0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
-    0x27, 0xff, 0x70, 0x28, 0x29, 0x2a, 0x2b, 0x2c,
+    0x27, 0x35, 0x70, 0x28, 0x29, 0x2a, 0x2b, 0x2c,
     0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x70, 0x45,
     0x73, 0x34, 0x71, 0x62, 0x63, 0x64, 0x65, 0x66,
     0x67, 0x68, 0x69, 0x6a, 0x6b, 0xff, 0xff, 0x42,
@@ -98,7 +112,7 @@ static const uint8_t at_set1_to_pc98[128] = {
     0x61, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0x33, 0xff, 0xff, 0xff, 0xff,
+    0x72, 0xff, 0xff, 0x33, 0xff, 0xff, 0x35, 0xff,
     0xff, 0x35, 0xff, 0x51, 0xff, 0x0d, 0xff, 0xff,
 };
 
@@ -127,6 +141,13 @@ struct Pc98KbdState {
     /* keyboard-side state */
     uint8_t lock_flags;
     uint8_t key_down[128];
+    bool host_shift;
+    bool guest_shift;
+    bool ctrl_down;
+    bool pending_valid;
+    bool pending_shift;
+    uint8_t pending_code;
+    uint8_t sent_code[128];
 
     /* 8251 USART state */
     uint8_t cfg_phase;
@@ -220,6 +241,33 @@ static void kbd_handle_command(Pc98KbdState *s, uint8_t value)
     }
 }
 
+/*
+ * Force the guest-visible Shift state.  The compatibility BIOS derives its
+ * shift byte from the Shift make/break codes, so the US layout can borrow
+ * shifted PC-98 keys for characters such as "=" and "+".
+ */
+static void kbd_set_guest_shift(Pc98KbdState *s, bool on)
+{
+    if (s->guest_shift == on) {
+        return;
+    }
+    kbd_enqueue(s, on ? 0x70 : 0xf0);
+    s->guest_shift = on;
+}
+
+/*
+ * Ctrl+XFER toggles the FEP.  Remember the new state, and that a toggle
+ * happened during the current Ctrl press, so the display can keep the old
+ * row until Ctrl is released.
+ */
+static void pc98_kbd_note_fep_toggle(Pc98KbdState *s, uint8_t code, bool down)
+{
+    if (down && s->ctrl_down && code == 0x35) {
+        pc98_kbd_fep_active = !pc98_kbd_fep_active;
+        pc98_kbd_ctrl_xfer = true;
+    }
+}
+
 static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
                            QemuInputEvent *evt)
 {
@@ -238,6 +286,106 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
         return;
     }
 
+    /*
+     * Shift is tracked here rather than simply forwarding the make/break
+     * code: character mapping may need to borrow a shifted PC-98 key for an
+     * unshifted host character (US "=") or suppress Shift for a character
+     * that is unshifted on PC-98 (US "@").  host_shift is what the user is
+     * holding; guest_shift is what the firmware has been told.  They differ
+     * only between a synthesised transition and the matching restore.
+     */
+    if (!(set1 & 0xff00) && (set1 == 0x2a || set1 == 0x36)) {
+        s->host_shift = evt->key.down;
+        kbd_set_guest_shift(s, s->host_shift);
+        s->pending_valid = false;
+        return;
+    }
+
+    /*
+     * Alt has no PC-98 counterpart.  Consume it and remember the state so
+     * the top-left key can act as the XFER key on hosts without one.
+     */
+    if ((!(set1 & 0xff00) && set1 == 0x38) ||
+        ((set1 & 0xff00) == 0xe000 && (set1 & 0x7f) == 0x38)) {
+        pc98_kbd_alt_down = evt->key.down;
+        s->pending_valid = false;
+        return;
+    }
+
+    /*
+     * Remember Ctrl for the Ctrl+XFER exception below.  The Ctrl key itself
+     * still goes through the normal physical path, so the firmware sees the
+     * usual 74h make/break and keeps its shift-state bit correct.
+     *
+     * Frontends such as SDL deliver repeated KEYDOWN events while a key is
+     * held.  Sending a break/make pair for each repeat makes NECAI redraw
+     * its status row repeatedly, which shows up as flicker, so ignore the
+     * repeats and keep the make from the first press until the real release.
+     */
+    if ((!(set1 & 0xff00) && set1 == 0x1d) ||
+        ((set1 & 0xff00) == 0xe000 && (set1 & 0x7f) == 0x1d)) {
+        if (evt->key.down && s->ctrl_down) {
+            return;
+        }
+        /* A new Ctrl press starts a fresh Ctrl+XFER window. */
+        pc98_kbd_ctrl_xfer = false;
+        s->ctrl_down = evt->key.down;
+    }
+    if (evt->key.down) {
+        /*
+         * Ctrl+letter shortcuts follow the character the host layout
+         * produced, so AZERTY/QWERTZ users get the letter their caps show.
+         * The one exception is the top-left key when Ctrl or Alt is held:
+         * PC-98 firmware defines Ctrl+XFER (scan code 35h) there and FEPs
+         * use it to toggle Japanese input, while Alt stands in for the
+         * physical XFER key (conversion / next candidate) on host keyboards
+         * that have no conversion key.  Both use the physical mapping
+         * instead of the host character.
+         */
+        bool use_pending = s->pending_valid;
+
+        if ((s->ctrl_down || pc98_kbd_alt_down) &&
+            !(set1 & 0xff00) && (set1 & 0x7f) == 0x29) {
+            use_pending = false;
+        }
+        if (use_pending) {
+            uint8_t code = s->pending_code;
+            bool need = s->pending_shift;
+
+            s->pending_valid = false;
+            /*
+             * Make the firmware's shift state match the PC-98 key we are
+             * about to send, then send that key.  Remember which code was
+             * used so the release can send the matching break even when the
+             * shifted and unshifted forms live on different PC-98 keys.
+             */
+            pc98_kbd_note_fep_toggle(s, code, true);
+            kbd_set_guest_shift(s, need);
+            kbd_enqueue(s, code);
+            if (!(set1 & 0xff00)) {
+                s->sent_code[set1 & 0x7f] = code;
+            }
+            return;
+        }
+    } else {
+        s->pending_valid = false;
+        if (!(set1 & 0xff00)) {
+            uint8_t code = s->sent_code[set1 & 0x7f];
+
+            if (code) {
+                /*
+                 * Release the key that the character mapping actually sent,
+                 * then restore the shift state the user is still holding so
+                 * the next key starts from the real state.
+                 */
+                kbd_enqueue(s, code | 0x80);
+                s->sent_code[set1 & 0x7f] = 0;
+                kbd_set_guest_shift(s, s->host_shift);
+                return;
+            }
+        }
+    }
+
     if ((set1 & 0xff00) == 0xe000) {
         keycode = at_set1_e0_to_pc98[set1 & 0x7f];
     } else if (set1 < 0x80) {
@@ -248,6 +396,7 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
     if (keycode == 0xff) {
         return;
     }
+    pc98_kbd_note_fep_toggle(s, keycode, evt->key.down);
 
     if (!evt->key.down) {
         if (s->key_down[keycode]) {
@@ -279,82 +428,42 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
 }
 
 /*
- * SDL keycodes below 0x80 are the unmodified character printed on the host
- * key.  Translate those symbols to the corresponding keys on the PC-98 JIS
- * layout instead of blindly treating a US keyboard as though its physical
- * punctuation keys had JIS legends.  The Linux keycodes returned here are
- * deliberately fed through the normal AT-set1-to-PC-98 path above, keeping a
- * single implementation of make/break and lock-key handling.
+ * The input layer hands us the character the host layout produced (keysym)
+ * before the event, while the event itself carries only a physical keycode.
+ * Search the PC-98 JIS tables for a key and shift level that produce that
+ * character and leave the result for pc98_kbd_event(), which inserts a
+ * Shift make/break only when the required level differs from the host's.
+ * This adapts to any host layout whose characters exist in JIS; anything
+ * else keeps the physical-key fallback.
  *
- * This correspondence follows the SDL keyboard map used by NP21/W.  Symbols
- * with no direct PC-98 key retain the physical-key fallback.
+ * Only frontends that supply keysyms (SDL, GTK, ...) take this path; VNC,
+ * curses and HMP sendkey keep the original physical mapping.  Guests that
+ * read raw scan codes see the PC-98 key that produces the character rather
+ * than the host key position, which is what text input needs but means
+ * punctuation can land on a different scan code than the host legend.
+ *
+ * The tables live in hw/input/pc98-kbd-keymap.h as a copy of the
+ * firmware's JIS tables; keep them in sync with roms/pc98bios/bios.S if
+ * the firmware tables ever change.
  */
 static unsigned int pc98_kbd_keycode_from_keysym(DeviceState *dev,
                                                   uint32_t keysym,
                                                   unsigned int keycode)
 {
-    static const uint16_t pc98_symbol_to_linux[128] = {
-        [' ']  = KEY_SPACE,
-        ['0']  = KEY_0,
-        ['1']  = KEY_1,
-        ['2']  = KEY_2,
-        ['3']  = KEY_3,
-        ['4']  = KEY_4,
-        ['5']  = KEY_5,
-        ['6']  = KEY_6,
-        ['7']  = KEY_7,
-        ['8']  = KEY_8,
-        ['9']  = KEY_9,
-        ['-']  = KEY_MINUS,
-        ['=']  = KEY_EQUAL,
-        ['^']  = KEY_EQUAL,
-        ['\\'] = KEY_YEN,
-        ['q']  = KEY_Q,
-        ['w']  = KEY_W,
-        ['e']  = KEY_E,
-        ['r']  = KEY_R,
-        ['t']  = KEY_T,
-        ['y']  = KEY_Y,
-        ['u']  = KEY_U,
-        ['i']  = KEY_I,
-        ['o']  = KEY_O,
-        ['p']  = KEY_P,
-        ['@']  = KEY_LEFTBRACE,
-        ['[']  = KEY_RIGHTBRACE,
-        ['a']  = KEY_A,
-        ['s']  = KEY_S,
-        ['d']  = KEY_D,
-        ['f']  = KEY_F,
-        ['g']  = KEY_G,
-        ['h']  = KEY_H,
-        ['j']  = KEY_J,
-        ['k']  = KEY_K,
-        ['l']  = KEY_L,
-        [';']  = KEY_SEMICOLON,
-        [':']  = KEY_APOSTROPHE,
-        [']']  = KEY_BACKSLASH,
-        ['z']  = KEY_Z,
-        ['x']  = KEY_X,
-        ['c']  = KEY_C,
-        ['v']  = KEY_V,
-        ['b']  = KEY_B,
-        ['n']  = KEY_N,
-        ['m']  = KEY_M,
-        [',']  = KEY_COMMA,
-        ['.']  = KEY_DOT,
-        ['/']  = KEY_SLASH,
-        ['_']  = KEY_RO,
-    };
-    unsigned int mapped;
+    Pc98KbdState *s = PC98_KBD(dev);
+    uint8_t code;
+    bool shift;
 
+    s->pending_valid = false;
     if (keysym == 0xa5) { /* Yen sign on macOS layouts */
-        return KEY_YEN;
+        keysym = '\\';
     }
-    if (keysym >= ARRAY_SIZE(pc98_symbol_to_linux)) {
-        return keycode;
+    if (pc98_kbd_char_to_key(keysym, &code, &shift)) {
+        s->pending_code = code;
+        s->pending_shift = shift;
+        s->pending_valid = true;
     }
-    mapped = pc98_symbol_to_linux[keysym];
-    return mapped ? mapped : keycode;
+    return keycode;
 }
 
 static const QemuInputHandler pc98_kbd_handler = {
@@ -490,6 +599,14 @@ static void pc98_kbd_reset(DeviceState *dev)
 
     s->lock_flags = 0;
     memset(s->key_down, 0, sizeof(s->key_down));
+    s->host_shift = false;
+    s->guest_shift = false;
+    s->ctrl_down = false;
+    pc98_kbd_alt_down = false;
+    s->pending_valid = false;
+    pc98_kbd_fep_active = false;
+    pc98_kbd_ctrl_xfer = false;
+    memset(s->sent_code, 0, sizeof(s->sent_code));
 
     s->cfg_phase = CFG_AWAIT_MODE;
     s->status_reg = KST_TXRDY | KST_TXEMPTY | KST_DSR;
@@ -522,12 +639,25 @@ static int pc98_kbd_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_pc98_kbd = {
     .name = "pc98-kbd",
-    .version_id = 1,
+    /*
+     * Version 2 adds the host-layout character mapping state.  Version 1
+     * streams also carry the complete 8251 state, so keep accepting them;
+     * the new fields only exist while a keysym-mapped key is in flight and
+     * are skipped when loading an older stream.
+     */
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = pc98_kbd_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(lock_flags, Pc98KbdState),
         VMSTATE_UINT8_ARRAY(key_down, Pc98KbdState, 128),
+        VMSTATE_BOOL_V(host_shift, Pc98KbdState, 2),
+        VMSTATE_BOOL_V(guest_shift, Pc98KbdState, 2),
+        VMSTATE_BOOL_V(ctrl_down, Pc98KbdState, 2),
+        VMSTATE_BOOL_V(pending_valid, Pc98KbdState, 2),
+        VMSTATE_BOOL_V(pending_shift, Pc98KbdState, 2),
+        VMSTATE_UINT8_V(pending_code, Pc98KbdState, 2),
+        VMSTATE_UINT8_ARRAY_V(sent_code, Pc98KbdState, 128, 2),
         VMSTATE_UINT8(cfg_phase, Pc98KbdState),
         VMSTATE_UINT8(status_reg, Pc98KbdState),
         VMSTATE_BOOL(rts, Pc98KbdState),

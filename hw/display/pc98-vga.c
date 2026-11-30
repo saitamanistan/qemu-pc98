@@ -38,6 +38,8 @@
 #include "hw/display/pc98-pegc.h"
 #include "hw/display/pc98-vga.h"
 #include "hw/i386/pc98.h"
+#include "hw/input/pc98-kbd.h"
+#include "system/address-spaces.h"
 #include "system/ioport.h"
 #include "system/memory.h"
 #include "system/reset.h"
@@ -1317,7 +1319,8 @@ static uint32_t gdc_data_read(void *opaque, uint32_t addr)
 
 /* display */
 
-static uint32_t *gdc_get_address(GDCState *s, int ofs, uint32_t mask)
+static uint32_t *gdc_get_address(GDCState *s, int ofs, uint32_t mask,
+                                 int rowheight)
 {
     if (s->dirty & GDC_DIRTY_SCROLL) {
         int x, y, ytop = 0, i;
@@ -1331,6 +1334,18 @@ static uint32_t *gdc_get_address(GDCState *s, int ofs, uint32_t mask)
             ra |= s->ra[4 * i + 3] << 24;
             sad = (ra << 1) & mask;
             len = (ra >> 20) & 0x3ff;
+            if (ofs == 2 && rowheight > 0) {
+                /*
+                 * The text GDC stores the partition length in raster lines,
+                 * while this address table is indexed by character rows.
+                 * NP21W/NP2 divides the descriptor length by the row height
+                 * (>>4 for 16-line rows); do the same here so a guest that
+                 * programs a 24-row area plus a one-row status area gets the
+                 * rows it asked for.  The graphics GDC keeps raster lines,
+                 * so only the text path converts.
+                 */
+                len /= rowheight;
+            }
 
             for (y = ytop; y < (ytop + len) && y < 480; y++) {
                 for (x = 0; x < 80; x++) {
@@ -4247,6 +4262,46 @@ static void update_palette(VGAState *s)
     }
 }
 
+/*
+ * NECAI writes a ten-cell resident label ("R" followed by three wide
+ * characters and "@") at the left of the 25th row and appends the mode
+ * indicators to the right.  Switching the FEP off clears only the
+ * indicators and leaves the label behind, so a row with nothing after the
+ * label is a stale status line, not an active one.
+ *
+ * Treat a row with content beyond the label as active, which keeps the
+ * command processor's key indicators from page 0 visible while the FEP
+ * is off.  FEPs that fill the whole row are unaffected; the trade-off is
+ * that a status line confined to the first ten cells would also be
+ * treated as stale.
+ */
+static bool text_status_line_has_payload(VGAState *s)
+{
+    int i;
+
+    for (i = 10; i < 80; i++) {
+        uint16_t cell = *(uint16_t *)(s->tvram + 0x1f00 + i * 2);
+
+        if (cell != 0x0000 && cell != 0x0020) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The compatibility BIOS keeps the keyboard shift state in its work area
+ * at 053Ah; bit 4 is Ctrl.  NECAI clears its mode indicators while Ctrl
+ * is held, and the label-only row must stay selected then if the FEP is
+ * on.  Without this check the display would fall back to the page-0 key
+ * indicators on every Ctrl press.
+ */
+static bool text_status_ctrl_held(void)
+{
+    return address_space_ldub(&address_space_memory, 0x053a,
+                              MEMTXATTRS_UNSPECIFIED, NULL) & 0x10;
+}
+
 static void render_chr_screen(VGAState *s)
 {
     int pl, bl, cl;
@@ -4270,7 +4325,55 @@ static void render_chr_screen(VGAState *s)
     }
     sdr = s->sdr + 1;
 
-    addr = gdc_get_address(&s->gdc_chr, 2, 0x1fff);
+    addr = gdc_get_address(&s->gdc_chr, 2, 0x1fff, bl);
+
+    /*
+     * The compatibility BIOS puts the 25th row in its own partition at
+     * 1F00h (second text page, last row).  FEPs such as NECAI write their
+     * mode indicator there.  When it has no mode indicators, decide from
+     * the FEP and Ctrl state whether the row is still the FEP's or is the
+     * stale label left by switching it off; in the latter case keep
+     * showing the command processor's key indicators from page 0.
+     *
+     * Only partition 1 is touched, and only when it starts at 1F00h, so
+     * guests that use other display-area layouts are unaffected.  The
+     * check is repeated on every render because the FEP writes the status
+     * row directly to VRAM, which does not dirty the GDC scroll state.
+     */
+    {
+        uint32_t ra = s->gdc_chr.ra[4] | ((uint32_t)s->gdc_chr.ra[5] << 8) |
+                      ((uint32_t)s->gdc_chr.ra[6] << 16) |
+                      ((uint32_t)s->gdc_chr.ra[7] << 24);
+        uint32_t sad = (ra << 1) & 0x1fff;
+        uint32_t len = (ra >> 20) & 0x3ff;
+
+        if (sad == 0x1f00 && len) {
+            uint32_t base;
+
+            /*
+             * A row with mode indicators belongs to an active FEP.  While
+             * Ctrl is held NECAI clears those indicators, so keep the FEP
+             * row when the FEP is known to be on.  A Ctrl+XFER toggle in
+             * flight must not change the row mid-press: leave the previous
+             * display until Ctrl is released, when the new state (payload
+             * or page 0) becomes visible.  A label-only row with the FEP
+             * off is stale and falls back to the page-0 indicators.
+             */
+            if (text_status_line_has_payload(s)) {
+                pc98_kbd_fep_active = true;
+                base = 0x1f00;
+            } else if (text_status_ctrl_held() && pc98_kbd_fep_active &&
+                       !pc98_kbd_ctrl_xfer) {
+                base = 0x1f00;
+            } else {
+                base = 0x0f00;
+            }
+
+            for (x = 0; x < 80; x++) {
+                s->gdc_chr.address[24][x] = base + x * 2;
+            }
+        }
+    }
     addr2 = addr + 160 * (sur + sdr);
     gdc_get_cursor_address(&s->gdc_chr, 0x1fff,
                            &cursor_addr, &cursor_top, &cursor_bottom);
@@ -4439,7 +4542,7 @@ static void render_gfx_screen(VGAState *s)
         return;
     }
 
-    addr = gdc_get_address(&s->gdc_gfx, 1, 0x7fff);
+    addr = gdc_get_address(&s->gdc_gfx, 1, 0x7fff, 0);
     if (s->bank_disp == DIRTY_VRAM0) {
         dest = s->vram0_buffer;
     } else {
