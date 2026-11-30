@@ -131,11 +131,9 @@ class PC98FddBootTest(QemuSystemTest):
         image = self.make_d88('pc98-2hd.d88', 0x20, 77, 8, 3)
         self.run_boot(image, 'd88')
 
-    @unittest.expectedFailure
     def test_d88_2dd_ipl(self):
-        # The compatibility BIOS has no 2DD (256 byte x 16) boot path:
-        # its floppy boot tries the 1.44 MB and 1 MB interfaces only.
-        # This test is the specification for adding one.
+        # 2DD (256 byte x 16) IPL boot through the D88 driver; the BIOS
+        # gained a 256-byte-sector boot path with the floppy-format work.
         image = self.make_d88('pc98-2dd.d88', 0x10, 80, 16, 1)
         self.run_boot(image, 'd88')
 
