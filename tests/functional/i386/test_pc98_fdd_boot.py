@@ -20,7 +20,9 @@ class PC98FddBootTest(QemuSystemTest):
     # write 'S' to the status-row page (A000:1F14 / A200:1F14) and a space
     # to the page-0 last row (A000:0F14 / A200:0F14).  With the 24+1
     # partition the bottom screen row comes from 1F00h; without it the
-    # same row comes from 0F00h and stays blank.
+    # same row comes from 0F00h and stays blank.  The two-page text VRAM
+    # layout and the 1F00h status row are documented in the PC-9801
+    # Programmer's Bible; np21w's maketext.c renders the same mapping.
     STATUS_IPL = bytes.fromhex(
         'b40a30c0cd18'
         'b800a08ec0bf141fb85300ab'
