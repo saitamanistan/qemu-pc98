@@ -41,6 +41,13 @@
 bool pc98_kbd_fep_active;
 bool pc98_kbd_ctrl_xfer;
 
+/*
+ * Alt has no PC-98 counterpart.  Track it so Alt + the top-left key can
+ * stand in for the physical XFER key on host keyboards that do not have a
+ * conversion key; Ctrl + the same key remains the FEP mode switch.
+ */
+static bool pc98_kbd_alt_down;
+
 #define KBD_FIFO_SIZE      256
 
 /* deliver queued bytes ~8 ms apart */
@@ -295,6 +302,17 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
     }
 
     /*
+     * Alt has no PC-98 counterpart.  Consume it and remember the state so
+     * the top-left key can act as the XFER key on hosts without one.
+     */
+    if ((!(set1 & 0xff00) && set1 == 0x38) ||
+        ((set1 & 0xff00) == 0xe000 && (set1 & 0x7f) == 0x38)) {
+        pc98_kbd_alt_down = evt->key.down;
+        s->pending_valid = false;
+        return;
+    }
+
+    /*
      * Remember Ctrl for the Ctrl+XFER exception below.  The Ctrl key itself
      * still goes through the normal physical path, so the firmware sees the
      * usual 74h make/break and keeps its shift-state bit correct.
@@ -317,14 +335,17 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
         /*
          * Ctrl+letter shortcuts follow the character the host layout
          * produced, so AZERTY/QWERTZ users get the letter their caps show.
-         * The one exception is the top-left key when Ctrl is held: PC-98
-         * firmware defines Ctrl+XFER (scan code 35h) there and FEPs use it
-         * to toggle Japanese input, so that key always uses the physical
-         * mapping instead of its host character.
+         * The one exception is the top-left key when Ctrl or Alt is held:
+         * PC-98 firmware defines Ctrl+XFER (scan code 35h) there and FEPs
+         * use it to toggle Japanese input, while Alt stands in for the
+         * physical XFER key (conversion / next candidate) on host keyboards
+         * that have no conversion key.  Both use the physical mapping
+         * instead of the host character.
          */
         bool use_pending = s->pending_valid;
 
-        if (s->ctrl_down && !(set1 & 0xff00) && (set1 & 0x7f) == 0x29) {
+        if ((s->ctrl_down || pc98_kbd_alt_down) &&
+            !(set1 & 0xff00) && (set1 & 0x7f) == 0x29) {
             use_pending = false;
         }
         if (use_pending) {
@@ -581,6 +602,7 @@ static void pc98_kbd_reset(DeviceState *dev)
     s->host_shift = false;
     s->guest_shift = false;
     s->ctrl_down = false;
+    pc98_kbd_alt_down = false;
     s->pending_valid = false;
     pc98_kbd_fep_active = false;
     pc98_kbd_ctrl_xfer = false;
