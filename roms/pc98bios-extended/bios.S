@@ -1351,8 +1351,12 @@ int18:
 	je	int18_cursor_stop
 	cmpb	$0x13, %ah
 	je	int18_cursor_position
+	cmpb	$0x14, %ah
+	je	int18_font_read
 	cmpb	$0x16, %ah
 	je	int18_text_clear
+	cmpb	$0x1a, %ah
+	je	int18_gaiji_register
 	cmpb	$0x31, %ah
 	je	int18_hires_status
 	cmpb	$0x40, %ah
@@ -4409,6 +4413,180 @@ fdd_drain_results:
 	ret
 
 	/* CPU reset while the main bank is already selected. */
+/*
+ * INT 18h AH=14h: read a character-generator pattern.
+ *
+ * DX holds the character code and BX:CX points at a caller buffer.
+ * The buffer receives a size word (0102h for the 8x16 forms, 0202h
+ * for 16x16) followed by the pattern, row-interleaved for the 16x16
+ * form; the size word is also returned in AX.  DH=80h reads an 8x16
+ * ANK glyph, DH=29h-2Bh reads the left half of a 16x16 glyph, and
+ * any other DH reads a full 16x16 glyph.  (DH=00h, the 8x8 ANK form,
+ * is not reachable through the CG window and stays unimplemented.)
+ * Patterns are fetched through the CG window ports (A1h/A3h code,
+ * A5h line, A9h data); the line register's bit 5 selects the left
+ * (set) or right (clear) half of a 16-dot glyph.
+ */
+int18_font_read:
+	pushw	%ds
+	pushw	%bx
+	pushw	%cx
+	pushw	%dx
+	pushw	%di
+	movw	%bx, %ds		/* buffer segment */
+	movw	%dx, %bx		/* BX = character code */
+	cmpb	$0x80, %bh
+	je	font_read_ank
+	cmpb	$0x29, %bh
+	jb	1f
+	cmpb	$0x2b, %bh
+	jbe	font_read_half
+1:	/* latch the two-byte code: A1h = DL, A3h = DH - 20h */
+	movw	$0xa1, %dx
+	movb	%bl, %al
+	outb	%al, %dx
+	movw	$0xa3, %dx
+	movb	%bh, %al
+	subb	$0x20, %al
+	outb	%al, %dx
+	movw	%cx, %di
+	movw	$0x0202, (%di)		/* size word: 16x16 */
+	addw	$2, %di
+	xorb	%cl, %cl
+2:	movb	%cl, %al
+	orb	$0x20, %al		/* left half */
+	movw	$0xa5, %dx
+	outb	%al, %dx
+	movw	$0xa9, %dx
+	inb	%dx, %al
+	movb	%al, (%di)
+	incw	%di
+	movb	%cl, %al		/* right half */
+	movw	$0xa5, %dx
+	outb	%al, %dx
+	movw	$0xa9, %dx
+	inb	%dx, %al
+	movb	%al, (%di)
+	incw	%di
+	incb	%cl
+	cmpb	$16, %cl
+	jb	2b
+	movw	$0x0202, %ax
+	jmp	font_read_done
+font_read_half:
+	movw	$0xa1, %dx
+	movb	%bl, %al
+	outb	%al, %dx
+	movw	$0xa3, %dx
+	movb	%bh, %al
+	subb	$0x20, %al
+	outb	%al, %dx
+	movw	%cx, %di
+	movw	$0x0102, (%di)		/* size word: 8x16 */
+	addw	$2, %di
+	xorb	%cl, %cl
+3:	movb	%cl, %al
+	orb	$0x20, %al		/* left half only */
+	movw	$0xa5, %dx
+	outb	%al, %dx
+	movw	$0xa9, %dx
+	inb	%dx, %al
+	movb	%al, (%di)
+	incw	%di
+	incb	%cl
+	cmpb	$16, %cl
+	jb	3b
+	movw	$0x0102, %ax
+	jmp	font_read_done
+font_read_ank:
+	movw	$0xa1, %dx
+	xorb	%al, %al
+	outb	%al, %dx
+	movw	$0xa3, %dx
+	movb	%bl, %al
+	outb	%al, %dx
+	movw	%cx, %di
+	movw	$0x0102, (%di)		/* size word: 8x16 */
+	addw	$2, %di
+	xorb	%cl, %cl
+4:	movb	%cl, %al
+	movw	$0xa5, %dx
+	outb	%al, %dx
+	movw	$0xa9, %dx
+	inb	%dx, %al
+	movb	%al, (%di)
+	incw	%di
+	incb	%cl
+	cmpb	$16, %cl
+	jb	4b
+	movw	$0x0102, %ax
+font_read_done:
+	popw	%di
+	popw	%dx
+	popw	%cx
+	popw	%bx
+	popw	%ds
+	jmp	int18_return
+
+/*
+ * INT 18h AH=1Ah: register a user-defined character (gaiji).
+ *
+ * DX holds the JIS code and BX:CX points at a caller buffer holding
+ * a size word followed by a 32-byte row-interleaved 16x16 pattern.
+ * Only the gaiji rows 76h/77h are writable; any other code is
+ * ignored, matching the hardware CG window, which only accepts
+ * writes in that range.  The pattern is stored through the CG
+ * window ports, left half (line bit 5 set) then right half.
+ */
+int18_gaiji_register:
+	pushw	%ax
+	movb	%dh, %al
+	andb	$0x7e, %al
+	cmpb	$0x76, %al
+	popw	%ax
+	jne	int18_return
+	pushw	%ds
+	pushw	%bx
+	pushw	%cx
+	pushw	%dx
+	pushw	%si
+	movw	%bx, %ds		/* buffer segment */
+	movw	%dx, %bx		/* BX = character code */
+	movw	%cx, %si
+	addw	$2, %si			/* pattern follows the size word */
+	movw	$0xa1, %dx
+	movb	%bl, %al
+	outb	%al, %dx
+	movw	$0xa3, %dx
+	movb	%bh, %al
+	subb	$0x20, %al
+	outb	%al, %dx
+	xorb	%cl, %cl
+1:	movb	%cl, %al
+	orb	$0x20, %al		/* left half */
+	movw	$0xa5, %dx
+	outb	%al, %dx
+	movb	(%si), %al
+	incw	%si
+	movw	$0xa9, %dx
+	outb	%al, %dx
+	movb	%cl, %al		/* right half */
+	movw	$0xa5, %dx
+	outb	%al, %dx
+	movb	(%si), %al
+	incw	%si
+	movw	$0xa9, %dx
+	outb	%al, %dx
+	incb	%cl
+	cmpb	$16, %cl
+	jb	1b
+	popw	%si
+	popw	%dx
+	popw	%cx
+	popw	%bx
+	popw	%ds
+	jmp	int18_return
+
 	.org	0x17ff0
 	ljmp	$BIOS_SEG, $0x0000
 

@@ -45,6 +45,28 @@ class PC98FddBootTest(QemuSystemTest):
         'b8e100abb8e100abb8e100abb8e100abb8e100abb8e100ab'
         'faf4ebfc')
 
+    # INT 18h AH=0Ah, fill a buffer at 0900:0000 with a size word and
+    # a 32-byte box-outline pattern, register it as gaiji 7621h via
+    # AH=1Ah, read it back via AH=14h into 0900:0100, then display the
+    # character (two TVRAM cells) in row 2 with attribute E1h.
+    GAIJI_IPL = bytes.fromhex(
+        '8cc88ed88ed0bc00'
+        '0fb40ab030cd18b8'
+        '00098ec031ff26c7'
+        '0502028d365c0083'
+        'c702b92000f3a4b4'
+        '1aba2176bb000931'
+        'c9cd18b414ba2176'
+        'bb0009b90001cd18'
+        'b800a08ec0bf4001'
+        'b85621ababb800a2'
+        '8ec0bf4001b8e100'
+        'ababfaf4ffff8001'
+        '8001800180018001'
+        '8001800180018001'
+        '8001800180018001'
+        '8001ffff')
+
     # IPL that proves it ran by writing magic words at physical 0x70000,
     # then halts: mov ax,0x7000; mov ds,ax; mov word [0],0xb007;
     # mov word [2],0x9801; cli; hlt; jmp hlt
@@ -348,6 +370,80 @@ class PC98FddBootTest(QemuSystemTest):
                         lit += 1
             self.assertGreater(lit, 40,
                                'graphic characters 99h/95h/98h did not draw')
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+    def test_compat_bios_gaiji_roundtrip(self):
+        # The IPL registers a box-outline pattern as gaiji 7621h via
+        # INT 18h AH=1Ah, reads it back via AH=14h into 0900:0100, and
+        # displays the character in TVRAM row 2.  The read-back buffer
+        # (physical 0x9100) must match the registered bytes exactly,
+        # and the screendump must show the box outline.
+        image = self.scratch_file('pc98-gaiji.img')
+        with open(image, 'wb') as floppy:
+            floppy.truncate(2 * 80 * 15 * 512)
+            floppy.write(self.GAIJI_IPL)
+        ppm = self.scratch_file('pc98-gaiji.ppm')
+        port = self._free_port()
+        proc = subprocess.Popen(
+            [self.qemu_bin,
+             '-M', 'pc9821',
+             '-accel', 'tcg',
+             '-display', 'none',
+             '-serial', 'none',
+             '-boot', 'a',
+             '-monitor', f'tcp:127.0.0.1:{port},server=on,wait=off',
+             '-drive', f'if=floppy,format=raw,readonly=on,file={image}'],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.time() + 10
+            while True:
+                try:
+                    sock = self._hmp_connect(port)
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        proc.kill()
+                        out = proc.communicate()[0].decode(errors='replace')
+                        self.fail('HMP did not start:\n' + out)
+                    time.sleep(0.25)
+            try:
+                time.sleep(2)
+                res = self._hmp_command(
+                    sock, 'xp /34bx 0x9100').decode(errors='replace')
+                got = []
+                for line in res.splitlines():
+                    addr, sep, rest = line.strip().partition(':')
+                    if not sep or len(addr) != 8:
+                        continue
+                    try:
+                        int(addr, 16)
+                    except ValueError:
+                        continue
+                    got += [int(tok, 16) for tok in rest.split()
+                            if tok.startswith('0x')]
+                self._hmp_command(sock,
+                                  'screendump ' + ppm.replace('\\', '/'))
+            finally:
+                sock.close()
+            expect = [0x02, 0x02, 0xff, 0xff] + [0x80, 0x01] * 14 + \
+                [0xff, 0xff]
+            self.assertEqual(got, expect,
+                             'AH=14h read-back differs from AH=1Ah pattern')
+            width, _height, pixels = self._read_ppm(ppm)
+            lit = 0
+            for y in range(28, 52):
+                for x in range(16):
+                    i = (y * width + x) * 3
+                    if pixels[i] + pixels[i + 1] + pixels[i + 2] > 300:
+                        lit += 1
+            self.assertGreater(lit, 40,
+                               'registered gaiji did not draw')
         finally:
             proc.terminate()
             try:
