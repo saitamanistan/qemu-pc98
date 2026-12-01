@@ -4239,9 +4239,20 @@ static void update_palette(VGAState *s)
         }
     } else if (s->mode2[MODE2_16COLOR]) {
         for (i = 0; i < 16; i++) {
-            r = s->anapal[PALETTE_R][i] << 4;
-            g = s->anapal[PALETTE_G][i] << 4;
-            b = s->anapal[PALETTE_B][i] << 4;
+            /*
+             * Present the 16-colour analog palette with its 0-7 range
+             * mapped onto 0-255: the standard palette defines its normal
+             * colours at 7, which is full intensity in the GDC-era
+             * presentation this mode provides, and a plain << 4 leaves
+             * them at half intensity (7 -> 112).  Zero stays zero, so
+             * black stays black; values above 7 saturate.
+             */
+            r = s->anapal[PALETTE_R][i];
+            g = s->anapal[PALETTE_G][i];
+            b = s->anapal[PALETTE_B][i];
+            r = (r >= 7) ? 0xff : (r * 255 + 3) / 7;
+            g = (g >= 7) ? 0xff : (g * 255 + 3) / 7;
+            b = (b >= 7) ? 0xff : (b * 255 + 3) / 7;
             s->palette_gfx16[i] = rgb_to_pixel(depth, r, g, b);
         }
     } else {
@@ -4557,12 +4568,14 @@ static void render_gfx_screen(VGAState *s)
             *dest++ = ((b & 0x01) >> 0) | ((r & 0x01) << 1) |
                       ((g & 0x01) << 2) | ((e & 0x01) << 3);
         }
-        if ((s->gdc_gfx.cs[0] & 0x1f) == 1) {
-            if (s->mode1[MODE1_200LINE]) {
-                memset(dest, 0, 640);
-            } else {
-                memcpy(dest, dest - 640, 640);
-            }
+        if (s->mode1[MODE1_200LINE]) {
+            /* 200-line mode: stretch each source line over two
+             * display lines, as the CRT does. */
+            memcpy(dest, dest - 640, 640);
+            dest += 640;
+            y++;
+        } else if ((s->gdc_gfx.cs[0] & 0x1f) == 1) {
+            memcpy(dest, dest - 640, 640);
             dest += 640;
             y++;
         }
