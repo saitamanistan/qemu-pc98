@@ -140,6 +140,8 @@ typedef struct FDrive {
     bool d88_stream;          /* current access slices the track as a
                                  uniform byte stream instead of following
                                  the recorded sector layout */
+    int64_t d88_off;          /* byte-stream position: offset of the
+                                 current chunk within the track data */
     bool d88_deleted;         /* current sector has a deleted data mark */
     uint8_t d88_err;          /* recorded FDC status (ST1 bits) of the
                                  current sector, 0 = none */
@@ -392,6 +394,7 @@ static void fd_init(FDrive *drv)
     drv->d88_idx = -1;
     drv->d88_rot = 0;
     drv->d88_stream = false;
+    drv->d88_off = 0;
     drv->d88_deleted = false;
     drv->d88_err = 0;
 }
@@ -476,7 +479,12 @@ static uint8_t fd_d88_last_r(BlockDriverState *bs, int tidx)
  *   A size mismatch at the first sector of a track therefore
  *   falls back to slicing the track's bdrv_d88_track_bytes() bytes with
  *   the requested size, and a transfer that started this way keeps
- *   slicing until it leaves the track.
+ *   slicing until it leaves the track.  The stream position is tracked
+ *   explicitly (d88_off), so a chunk sequence can run past the last
+ *   sliced sector: a 4096-byte track 0 may be read as one 5120-byte
+ *   stream, and the fifth 1024-byte chunk continues on the next track
+ *   (the other head of the cylinder) instead of reporting No Data and
+ *   failing the whole read.
  *
  * Returns 1 if the cylinder changed, 0 if not, 5 if there is no such
  * sector (the controller reports No Data).
@@ -490,6 +498,8 @@ static int fd_d88_seek(FDrive *drv, uint8_t head, uint8_t track, uint8_t sect)
     D88SectorInfo info;
     bool recorded = false;
     bool have_info = false;
+    bool stream_extend = false;
+    int64_t stream_off = 0;
 
     bytes = bdrv_d88_track_bytes(bs, tidx);
     bps = drv->xfer_bps ? drv->xfer_bps : 512;
@@ -504,15 +514,25 @@ static int fd_d88_seek(FDrive *drv, uint8_t head, uint8_t track, uint8_t sect)
             recorded = true;
         } else if (drv->d88_stream && drv->d88_tidx == tidx) {
             /* A byte-stream transfer is already running on this track. */
+            if (sect == drv->sect + 1 && drv->bps == bps) {
+                /* It continues where the previous chunk ended. */
+                stream_off = drv->d88_off + drv->bps;
+                stream_extend = true;
+            } else {
+                stream_off = (int64_t)(sect - 1) * bps;
+            }
         } else if (!drv->d88_stream && drv->d88_idx >= 0 &&
                    drv->d88_tidx == tidx && sect == drv->sect + 1) {
             /* Next sector of a recorded-layout transfer. */
             recorded = true;
         } else if (sect == 1) {
             /* Byte-stream access starts at the first sector. */
+            stream_off = 0;
         } else {
             return 5;
         }
+    } else {
+        stream_off = (int64_t)(sect - 1) * bps;
     }
 
     if (drv->track != track) {
@@ -539,10 +559,13 @@ static int fd_d88_seek(FDrive *drv, uint8_t head, uint8_t track, uint8_t sect)
     }
 
     drv->d88_stream = true;
+    drv->d88_off = stream_off;
     n_sect = bytes / bps;
     drv->last_sect = n_sect > 0 ? n_sect : 1;
-    if (sect < 1 || n_sect < 1 || sect > n_sect ||
-        (uint32_t)(sect - 1) * bps >= (uint32_t)bytes) {
+    if (sect < 1 || n_sect < 1 || stream_off < 0 || stream_off > bytes ||
+        (!stream_extend && (sect > n_sect ||
+                            (uint32_t)(sect - 1) * bps >=
+                            (uint32_t)bytes))) {
         return 5;
     }
     drv->bps = bps;
@@ -587,8 +610,7 @@ static int fd_read_sector(FDrive *drv, void *buf)
 {
     if (drv->d88) {
         BlockDriverState *bs = fd_d88_bs(drv);
-        int64_t slot, off;
-        int bps = fd_bps(drv), bytes;
+        int bps = fd_bps(drv);
         int ret;
 
         if (!bs) {
@@ -607,30 +629,54 @@ static int fd_read_sector(FDrive *drv, void *buf)
                 return ret;
             }
         }
-        bytes = bdrv_d88_track_bytes(bs, drv->d88_tidx);
         /*
-         * bdrv_d88_sector_info() returns an absolute (slot based) offset;
-         * the first sector of the track therefore starts at the slot base.
+         * Serve the chunk from the track byte stream at d88_off.  The
+         * stream continues on the following track (the other head of
+         * the cylinder) when this track's data runs out; past the last
+         * recorded track it reads as zeros.
+         * bdrv_d88_sector_info() returns an absolute (slot based)
+         * offset; the first sector of a track starts at its slot base.
          */
         {
-            D88SectorInfo info0;
-            if (bdrv_d88_sector_info(bs, drv->d88_tidx, 0, &info0) < 0) {
-                slot = 0;
-            } else {
-                slot = info0.voffset;
+            int tidx = drv->d88_tidx;
+            int64_t pos = drv->d88_off;
+            int done = 0;
+
+            if (pos < 0) {
+                memset(buf, 0, bps);
+                return 0;
             }
+            while (done < bps) {
+                D88SectorInfo info0;
+                int tbytes = bdrv_d88_track_bytes(bs, tidx);
+                int chunk;
+
+                if (tbytes <= 0 ||
+                    bdrv_d88_sector_info(bs, tidx, 0, &info0) < 0) {
+                    break;
+                }
+                if (pos >= tbytes) {
+                    pos -= tbytes;
+                    tidx++;
+                    continue;
+                }
+                chunk = tbytes - pos;
+                if (chunk > bps - done) {
+                    chunk = bps - done;
+                }
+                ret = blk_pread(drv->blk, info0.voffset + pos, chunk,
+                                (uint8_t *)buf + done, 0);
+                if (ret < 0) {
+                    break;
+                }
+                done += chunk;
+                pos += chunk;
+            }
+            if (done < bps) {
+                memset((uint8_t *)buf + done, 0, bps - done);
+            }
+            return done;
         }
-        off = slot + (int64_t)(drv->sect - 1) * bps;
-        if (bytes <= 0 || off + bps > slot + bytes) {
-            memset(buf, 0, bps);
-            return 0;
-        }
-        ret = blk_pread(drv->blk, off, bps, buf, 0);
-        if (ret < 0) {
-            memset(buf, 0, bps);
-            return 0;
-        }
-        return ret;
     }
     return blk_pread(drv->blk, fd_offset(drv), fd_bps(drv), buf, 0);
 }

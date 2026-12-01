@@ -1449,6 +1449,77 @@ static void test_pc98_fdc_d88_stream_fallback_read(void)
     g_assert_cmpint(g_remove(image), ==, 0);
 }
 
+
+/* The Ys loader's access pattern: track 0 (16 x 256 bytes) is read as
+ * one 5120-byte byte stream with N=3; the fifth 1024-byte chunk
+ * continues on the next track (5 x 1024 bytes).  A standalone size
+ * mismatch keeps reporting No Data. */
+static void test_pc98_fdc_d88_stream_crossing_read(void)
+{
+    g_autofree char *image = NULL;
+    D88TestSector secs[16], secs1[5];
+    D88TestTrack tracks[2];
+    uint8_t expected[1024];
+    uint8_t result[7];
+    QTestState *qts;
+    int i, chunk;
+
+    for (i = 0; i < 16; i++) {
+        secs[i] = (D88TestSector){ 0, 0, i + 1, 1 };
+    }
+    for (i = 0; i < 5; i++) {
+        secs1[i] = (D88TestSector){ 0, 1, i + 1, 3 };
+    }
+    tracks[0] = (D88TestTrack){ 0, 16, secs };
+    tracks[1] = (D88TestTrack){ 1, 5, secs1 };
+    image = pc98_d88_create(0x10, tracks, 2);
+
+    qts = qtest_initf(
+        "-machine pc9801 -nodefaults -display none "
+        "-drive if=floppy,unit=0,format=d88,file=%s", image);
+    qtest_outb(qts, PC98_FDC_CTRL,
+               PC98_FDC_CTRL_MOTOR | PC98_FDC_CTRL_NRESET);
+
+    /* same-size regression: R3 read with its recorded size code */
+    d88_test_expect(expected, 0, 2, 256);
+    pc98_fdc_send_read(qts, 0, 0, 3, 1, 16);
+    for (i = 0; i < 256; i++) {
+        g_assert_cmphex(qtest_inb(qts, PC98_FDC_FIFO), ==, expected[i]);
+    }
+    pc98_fdc_read_result(qts, result);
+    g_assert_cmphex(result[0] & 0xc0, ==, 0x00);
+    g_assert_cmphex(result[5], ==, 3);
+    g_assert_cmphex(result[6], ==, 1);
+
+    /* a standalone size mismatch still reports No Data */
+    pc98_fdc_pio_read_nodata(qts, 0, 0, 3, 3, 16);
+
+    /* chunked stream: R1..R4 slice track 0 into 1024-byte chunks,
+     * R5 continues with the first chunk of the next track */
+    for (chunk = 0; chunk < 5; chunk++) {
+        if (chunk < 4) {
+            for (i = 0; i < 4; i++) {
+                d88_test_expect(expected + i * 256, 0,
+                                chunk * 4 + i, 256);
+            }
+        } else {
+            d88_test_expect(expected, 1, 0, 1024);
+        }
+        pc98_fdc_send_read(qts, 0, 0, chunk + 1, 3, 16);
+        for (i = 0; i < 1024; i++) {
+            g_assert_cmphex(qtest_inb(qts, PC98_FDC_FIFO), ==,
+                            expected[i]);
+        }
+        pc98_fdc_read_result(qts, result);
+        g_assert_cmphex(result[0] & 0xc0, ==, 0x00);
+        g_assert_cmphex(result[5], ==, chunk + 1);
+        g_assert_cmphex(result[6], ==, 3);
+    }
+
+    qtest_quit(qts);
+    g_assert_cmpint(g_remove(image), ==, 0);
+}
+
 /* 2DD with 16 x 256 bytes on every track, like many PC-98 game disks */
 static void test_pc98_fdc_d88_2dd_256_pio_read(void)
 {
@@ -2531,6 +2602,8 @@ int main(int argc, char **argv)
                    test_pc98_fdc_d88_mixed_dma_read);
     qtest_add_func("/pc98/fdc/d88/stream-fallback-read",
                    test_pc98_fdc_d88_stream_fallback_read);
+    qtest_add_func("/pc98/fdc/d88/stream-crossing-read",
+                   test_pc98_fdc_d88_stream_crossing_read);
     qtest_add_func("/pc98/fdc/no-media-not-ready",
                    test_pc98_fdc_no_media_not_ready);
     qtest_add_func("/pc98/fdc/seek-not-ready",
