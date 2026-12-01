@@ -4241,20 +4241,20 @@ static void update_palette(VGAState *s)
         }
     } else if (s->mode2[MODE2_16COLOR]) {
         for (i = 0; i < 16; i++) {
-            /*
-             * Present the 16-colour analog palette with its 0-7 range
-             * mapped onto 0-255: the standard palette defines its normal
-             * colours at 7, which is full intensity in the GDC-era
-             * presentation this mode provides, and a plain << 4 leaves
-             * them at half intensity (7 -> 112).  Zero stays zero, so
-             * black stays black; values above 7 saturate.
-             */
             r = s->anapal[PALETTE_R][i];
             g = s->anapal[PALETTE_G][i];
             b = s->anapal[PALETTE_B][i];
-            r = (r >= 7) ? 0xff : (r * 255 + 3) / 7;
-            g = (g >= 7) ? 0xff : (g * 255 + 3) / 7;
-            b = (b >= 7) ? 0xff : (b * 255 + 3) / 7;
+            /*
+             * The analog palette DAC takes 4-bit components in the
+             * range 0-15 on both machine generations, and the output
+             * level is linear in the component value, so expand each
+             * component with v * 17 to cover the full 0-255 range.
+             * This matches the hardware and the NP2 family's
+             * conversion.
+             */
+            r *= 17;
+            g *= 17;
+            b *= 17;
             s->palette_gfx16[i] = rgb_to_pixel(depth, r, g, b);
         }
     } else {

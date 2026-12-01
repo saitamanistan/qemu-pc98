@@ -144,6 +144,37 @@ class PC98FddBootTest(QemuSystemTest):
         'ba0105b82a00effaf4ebfc'
         'ba0105b82b00effaf4ebfc')
 
+    # IPL for the analog-palette test: clear the text pages, switch
+    # the display on, select the full 640x400 colour graphics area
+    # through the firmware (INT 18h AH=42h with CH=C0h, then AH=40h
+    # to start the graphics layer; AH=42h also selects the analog
+    # palette mode), program palette entry 7 to (7,7,7), entry 15
+    # to (15,15,15) and entry 4 to (R,G,B) = (3,5,6) through the
+    # palette ports A8h-AEh, then fill three horizontal bands
+    # through the plane windows: rows 0-49 with index 7 (planes
+    # B/R/G), rows 50-99 with index 15 (planes B/R/G/E), rows
+    # 100-149 with index 4 (plane G only).  Assembled from
+    # palette-ipl.S (kept with the qemu-pc98 working notes);
+    # 219 bytes.
+    PALETTE_IPL = bytes.fromhex(
+        'fa31c08ed88ed0bc007cfb'
+        'b800a08ec031ffb9001031c0f3ab'
+        'b800a28ec031ffb9001031c0f3ab'
+        'b00fe668b442b900c0cd18'
+        'b440cd18b001e66a'
+        'b007e6a8b007e6aae6ace6ae'
+        'b00fe6a8b00fe6aae6ace6ae'
+        'b004e6a8b005e6aab003e6acb006e6ae'
+        'b800a88ec031ffb9a00fb0fff3aa'
+        'b800b08ec031ffb9a00fb0fff3aa'
+        'b800b88ec031ffb9a00fb0fff3aa'
+        'b800a88ec0bfa00fb9a00fb0fff3aa'
+        'b800b08ec0bfa00fb9a00fb0fff3aa'
+        'b800b88ec0bfa00fb9a00fb0fff3aa'
+        'b800e08ec0bfa00fb9a00fb0fff3aa'
+        'b800b88ec0bf401fb9a00fb0fff3aa'
+        'faf4ebfd')
+
     # IPL that proves it ran by writing magic words at physical 0x70000,
     # then halts: mov ax,0x7000; mov ds,ax; mov word [0],0xb007;
     # mov word [2],0x9801; cli; hlt; jmp hlt
@@ -693,6 +724,83 @@ class PC98FddBootTest(QemuSystemTest):
     def test_compat_bios_fdd_unit_map_one_drive(self):
         # With nothing attached to unit 1 the map keeps only unit 0.
         self.boot_unit_map(0x01, None)
+
+    def boot_palette_ppm(self, machine):
+        """Boot the palette IPL on the given machine; return the
+        screendump as (width, height, pixels)."""
+        image = self.scratch_file(f'pc98-palette-{machine}.img')
+        with open(image, 'wb') as floppy:
+            floppy.truncate(2 * 80 * 15 * 512)
+            floppy.write(self.PALETTE_IPL)
+        ppm = self.scratch_file(f'pc98-palette-{machine}.ppm')
+        port = self._free_port()
+        proc = subprocess.Popen(
+            [self.qemu_bin,
+             '-M', machine,
+             '-accel', 'tcg',
+             '-display', 'none',
+             '-serial', 'none',
+             '-boot', 'a',
+             '-monitor', f'tcp:127.0.0.1:{port},server=on,wait=off',
+             '-drive', f'if=floppy,format=raw,readonly=on,file={image}'],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.time() + 10
+            while True:
+                try:
+                    sock = self._hmp_connect(port)
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        proc.kill()
+                        out = proc.communicate()[0].decode(errors='replace')
+                        self.fail('HMP did not start:\n' + out)
+                    time.sleep(0.25)
+            try:
+                time.sleep(2)
+                self._hmp_command(sock,
+                                  'screendump ' + ppm.replace('\\', '/'))
+            finally:
+                sock.close()
+            return self._read_ppm(ppm)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    @staticmethod
+    def _ppm_pixel(width, pixels, x, y):
+        i = (y * width + x) * 3
+        return pixels[i], pixels[i + 1], pixels[i + 2]
+
+    def test_palette_machine_scale_pc9821(self):
+        # Each 4-bit analog palette component expands linearly over
+        # the full output range (v * 17) on both machine types: the
+        # band filled with entry 7 = (7,7,7) renders mid-grey (119),
+        # the entry 15 band renders full white, and entry 4 = (3,5,6)
+        # keeps its relative weights.
+        width, _height, pixels = self.boot_palette_ppm('pc9821')
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 25),
+                         (119, 119, 119))
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 75),
+                         (255, 255, 255))
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 125),
+                         (51, 85, 102))
+
+    def test_palette_machine_scale_pc9801(self):
+        # pc9801 uses the same linear expansion as pc9821 (the
+        # palette DAC range is 0-15 on both generations), so the
+        # expected band colours are identical; keeping both tests
+        # guards against a machine-dependent scale creeping back.
+        width, _height, pixels = self.boot_palette_ppm('pc9801')
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 25),
+                         (119, 119, 119))
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 75),
+                         (255, 255, 255))
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 125),
+                         (51, 85, 102))
 
 
 
