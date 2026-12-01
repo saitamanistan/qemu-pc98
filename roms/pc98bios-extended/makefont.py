@@ -76,6 +76,85 @@ CONTROL_ARROWS = {
     0x1F: "\u2193",
 }
 
+# PC-98 ANK graphic characters (80h-9Fh): block fills and box-drawing
+# (keisen) glyphs.  CP932 gives these codes no printable mapping, so
+# without this table they generate as blank cells and window frames drawn
+# with them lose their horizontal rules entirely.  The shapes are pure
+# geometry -- filled blocks, straight bars and junctions -- drawn here
+# from segments: the vertical spine is column 4 (bit 08h) and the
+# horizontal spine is row 8 of 16.
+_GRAPHIC_VBAR = 0x08
+_GRAPHIC_STUB_RIGHT = 0xF8  # spine row from the left edge to the spine
+_GRAPHIC_STUB_LEFT = 0x0F   # spine row from the spine to the right edge
+
+# Junction glyphs: code -> (spine row, up, down, left, right).
+_GRAPHIC_JUNCTIONS = {
+    0x8F: (8, True, True, True, True),     # cross
+    0x90: (8, True, False, True, True),    # T, stem up
+    0x91: (8, False, True, True, True),    # T, stem down
+    0x92: (8, True, True, False, True),    # T, stem right
+    0x93: (8, True, True, True, False),    # T, stem left
+    0x95: (8, False, False, True, True),   # horizontal rule
+    0x98: (8, False, True, True, False),   # corner
+    0x99: (8, False, True, False, True),   # corner
+    0x9A: (8, True, False, True, False),   # corner
+    0x9B: (8, True, False, False, True),   # corner
+}
+
+# The four diagonal/arc glyphs cannot be built from straight segments;
+# their rows are listed outright (lower and upper halves respectively).
+_GRAPHIC_ARCS = {
+    0x9C: (8, (0x01, 0x02, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08)),
+    0x9D: (8, (0xC0, 0x20, 0x10, 0x10, 0x08, 0x08, 0x08, 0x08)),
+    0x9E: (0, (0x08, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x02, 0x01)),
+    0x9F: (0, (0x08, 0x08, 0x08, 0x08, 0x08, 0x10, 0x10, 0x20, 0xC0)),
+}
+
+
+def graphic_ank_rasterize(code: int, height: int) -> list[int] | None:
+    """Return the PC-98 graphic glyph for an 8-pixel-wide cell, or None."""
+    if not 0x80 <= code <= 0x9F:
+        return None
+
+    rows = [0] * 16
+    if 0x80 <= code <= 0x87:
+        # Lower block fills, growing two rows at a time from the bottom.
+        filled = 2 * (code - 0x80 + 1)
+        rows = [0xFF if row >= 16 - filled else 0 for row in range(16)]
+    elif 0x88 <= code <= 0x8E:
+        # Left-aligned vertical bars, one pixel wider per code.
+        bits = (0xFF << (8 - (code - 0x88 + 1))) & 0xFF
+        rows = [bits] * 16
+    elif code == 0x94:
+        rows[0] = 0xFF
+    elif code == 0x96:
+        rows = [_GRAPHIC_VBAR] * 16
+    elif code == 0x97:
+        rows = [0x01] * 16
+    elif code in _GRAPHIC_JUNCTIONS:
+        spine, up, down, left, right = _GRAPHIC_JUNCTIONS[code]
+        for row in range(16):
+            if row < spine:
+                rows[row] = _GRAPHIC_VBAR if up else 0
+            elif row > spine:
+                rows[row] = _GRAPHIC_VBAR if down else 0
+        if left and right:
+            rows[spine] = 0xFF
+        elif right:
+            rows[spine] = _GRAPHIC_STUB_RIGHT
+        elif left:
+            rows[spine] = _GRAPHIC_STUB_LEFT
+    elif code in _GRAPHIC_ARCS:
+        start, pattern = _GRAPHIC_ARCS[code]
+        for index, bits in enumerate(pattern):
+            rows[start + index] = bits
+
+    if height == 16:
+        return rows
+    # The legacy 8-row set merges row pairs so no stroke is lost.
+    return [rows[row] | rows[row + 1] for row in range(0, 16, 2)]
+
+
 
 def decode_ank(code: int) -> str | None:
     if code < 0x20 or code == 0x7F:
@@ -237,6 +316,10 @@ def special_ank_rasterize(
         ]
         top = (height - len(rendered)) // 2
         return [0] * top + rendered + [0] * (height - top - len(rendered))
+
+    graphic = graphic_ank_rasterize(code, height)
+    if graphic is not None:
+        return graphic
 
     arrow = CONTROL_ARROWS.get(code)
     if arrow is not None:

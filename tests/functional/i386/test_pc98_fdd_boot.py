@@ -33,6 +33,17 @@ class PC98FddBootTest(QemuSystemTest):
         'b800a28ec0bf140fb0e1aa'
         'fbf4ebfc')
     DEBUG_EXIT_STATUS = (0x2a << 1) | 1
+    # INT 18h AH=0Ah, then a box top edge in TVRAM row 2: corner 99h,
+    # four 95h horizontal rules, corner 98h, all with attribute E1h.
+    # The PC-98 graphic characters 80h-9Fh are synthesized by
+    # makefont.py; if they generate blank, the whole edge vanishes.
+    GRAPHIC_IPL = bytes.fromhex(
+        'b40a30c0cd18'
+        'b800a08ec0bf4001'
+        'b89900abb89500abb89500abb89500abb89500abb89800ab'
+        'b800a28ec0bf4001'
+        'b8e100abb8e100abb8e100abb8e100abb8e100abb8e100ab'
+        'faf4ebfc')
 
     # IPL that proves it ran by writing magic words at physical 0x70000,
     # then halts: mov ax,0x7000; mov ds,ax; mov word [0],0xb007;
@@ -281,6 +292,62 @@ class PC98FddBootTest(QemuSystemTest):
                         lit += 1
             self.assertGreater(lit, 10,
                                'status row did not come from 1F00h')
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+    def test_compat_font_graphic_chars(self):
+        # The IPL draws a box top edge (99h, 95h x4, 98h) in text row 2.
+        # With the graphic characters present the screendump shows the
+        # horizontal spine and the corners' vertical stems; with the
+        # range blank nothing of the edge is lit at all.
+        image = self.scratch_file('pc98-graphic.img')
+        with open(image, 'wb') as floppy:
+            floppy.truncate(2 * 80 * 15 * 512)
+            floppy.write(self.GRAPHIC_IPL)
+        ppm = self.scratch_file('pc98-graphic.ppm')
+        port = self._free_port()
+        proc = subprocess.Popen(
+            [self.qemu_bin,
+             '-M', 'pc9821',
+             '-accel', 'tcg',
+             '-display', 'none',
+             '-serial', 'none',
+             '-boot', 'a',
+             '-monitor', f'tcp:127.0.0.1:{port},server=on,wait=off',
+             '-drive', f'if=floppy,format=raw,readonly=on,file={image}'],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.time() + 10
+            while True:
+                try:
+                    sock = self._hmp_connect(port)
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        proc.kill()
+                        out = proc.communicate()[0].decode(errors='replace')
+                        self.fail('HMP did not start:\n' + out)
+                    time.sleep(0.25)
+            try:
+                time.sleep(2)
+                self._hmp_command(sock,
+                                  'screendump ' + ppm.replace('\\', '/'))
+            finally:
+                sock.close()
+            width, _height, pixels = self._read_ppm(ppm)
+            lit = 0
+            for y in range(32, 48):
+                for x in range(48):
+                    i = (y * width + x) * 3
+                    if pixels[i] + pixels[i + 1] + pixels[i + 2] > 300:
+                        lit += 1
+            self.assertGreater(lit, 40,
+                               'graphic characters 99h/95h/98h did not draw')
         finally:
             proc.terminate()
             try:
