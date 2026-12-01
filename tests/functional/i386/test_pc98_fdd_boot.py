@@ -175,6 +175,57 @@ class PC98FddBootTest(QemuSystemTest):
         'b800b88ec0bf401fb9a00fb0fff3aa'
         'faf4ebfd')
 
+    # IPL for the palette readback test: the same setup and palette
+    # programming as PALETTE_IPL (entry 7 to (7,7,7), entry 4 to
+    # (G,R,B) = (5,3,6)), then read both entries back through the
+    # palette ports A8h-AEh and exit 0x2a only if every component
+    # matches what was stored; 0x2b on the first mismatch.
+    PALETTE_READBACK_IPL = bytes.fromhex(
+        'fa31c08ed88ed0bc007cfb'
+        'b800a08ec031ffb9001031c0f3ab'
+        'b800a28ec031ffb9001031c0f3ab'
+        'b00fe668b442b900c0cd18'
+        'b440cd18b001e66a'
+        'b007e6a8b007e6aae6ace6ae'
+        'b004e6a8b005e6aab003e6acb006e6ae'
+        'b007e6a8e4aa3c07752d'
+        'e4ac3c077527'
+        'e4ae3c077521'
+        'b004e6a8e4aa3c057517'
+        'e4ac3c037511'
+        'e4ae3c06750b'
+        'ba0105b82a00effaf4ebfc'
+        'ba0105b82b00effaf4ebfc')
+
+    # IPL for the display mode-switch test: the PALETTE_IPL setup
+    # and its rows 0-49 band fill in 16-colour analog mode, then
+    # select 256-colour mode through the mode flip-flop at port 6Ah
+    # (flip-flop 03h enables the write mask, flip-flop 10h selects
+    # the 256-colour mode), program palette entry 100 to the 8-bit
+    # colour (R,G,B) = (200,100,50), and fill the packed
+    # framebuffer through the A800h window: rows 0-49 with bank 0
+    # selected at E0004h, rows 110-149 with bank 2 selected (the
+    # window offset of row 110 within bank 2 is 4864).
+    MODE256_IPL = bytes.fromhex(
+        'fa31c08ed88ed0bc007cfb'
+        'b800a08ec031ffb9001031c0f3ab'
+        'b800a28ec031ffb9001031c0f3ab'
+        'b00fe668b442b900c0cd18'
+        'b440cd18b001e66a'
+        'b007e6a8b007e6aae6ace6ae'
+        'b00fe6a8b00fe6aae6ace6ae'
+        'b004e6a8b005e6aab003e6acb006e6ae'
+        'b800a88ec031ffb9a00fb0fff3aa'
+        'b800b08ec031ffb9a00fb0fff3aa'
+        'b800b88ec031ffb9a00fb0fff3aa'
+        'b007e66ab021e66a'
+        'b064e6a8b064e6aab0c8e6acb032e6ae'
+        'b800e08ec0bf0400b80000268905'
+        'b800a88ec031ffb9007db064f3aa'
+        'b800e08ec0bf0400b80200268905'
+        'b800a88ec0bf0013b90064b064f3aa'
+        'faf4ebfd')
+
     # IPL that proves it ran by writing magic words at physical 0x70000,
     # then halts: mov ax,0x7000; mov ds,ax; mov word [0],0xb007;
     # mov word [2],0x9801; cli; hlt; jmp hlt
@@ -725,14 +776,15 @@ class PC98FddBootTest(QemuSystemTest):
         # With nothing attached to unit 1 the map keeps only unit 0.
         self.boot_unit_map(0x01, None)
 
-    def boot_palette_ppm(self, machine):
+    def boot_palette_ppm(self, machine, ipl=None, name=None):
         """Boot the palette IPL on the given machine; return the
         screendump as (width, height, pixels)."""
-        image = self.scratch_file(f'pc98-palette-{machine}.img')
+        tag = name or machine
+        image = self.scratch_file(f'pc98-palette-{tag}.img')
         with open(image, 'wb') as floppy:
             floppy.truncate(2 * 80 * 15 * 512)
-            floppy.write(self.PALETTE_IPL)
-        ppm = self.scratch_file(f'pc98-palette-{machine}.ppm')
+            floppy.write(ipl or self.PALETTE_IPL)
+        ppm = self.scratch_file(f'pc98-palette-{tag}.ppm')
         port = self._free_port()
         proc = subprocess.Popen(
             [self.qemu_bin,
@@ -788,6 +840,97 @@ class PC98FddBootTest(QemuSystemTest):
                          (255, 255, 255))
         self.assertEqual(self._ppm_pixel(width, pixels, 320, 125),
                          (51, 85, 102))
+
+    @staticmethod
+    def _brighten(value, percent=150):
+        """Predict one component after the display-side brightness
+        LUT: a gamma lift that keeps 0 at 0 and 255 at 255."""
+        return int(255 * (value / 255) ** (100 / percent) + 0.5)
+
+    def test_palette_brightness_150(self):
+        # With brightness=150 the rendered bands follow the gamma
+        # LUT applied to the linear palette values: the mid-grey
+        # band lifts, full white stays white, and the mixed band
+        # keeps its relative weights through the same curve.
+        width, _height, pixels = self.boot_palette_ppm(
+            'pc9821,brightness=150', name='pc9821-bright150')
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 25),
+                         (self._brighten(119),) * 3)
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 75),
+                         (255, 255, 255))
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 125),
+                         (self._brighten(51), self._brighten(85),
+                          self._brighten(102)))
+
+    def test_palette_readback_ignores_brightness(self):
+        # The brightness adjustment is render-side only: an IPL
+        # that programs palette entries 7 and 4 and reads them back
+        # through the palette ports observes the stored values
+        # verbatim, at the default brightness (via boot_floppy) and
+        # again at brightness=150.
+        self.boot_floppy('palread.raw', 1200 * 1024,
+                         ipl=self.PALETTE_READBACK_IPL)
+        image = self.scratch_file('palread.raw')
+        proc = self.boot_proc(image, 'raw',
+                              machine='pc9821,brightness=150')
+        self.assertEqual(proc.returncode, self.DEBUG_EXIT_STATUS,
+                         'palette readback changed under brightness:\n'
+                         + proc.stdout)
+
+    def test_display_mode_switch_256color(self):
+        # On a PEGC-enabled machine the palette IPL renders the
+        # same linear colours as without PEGC.
+        width, _height, pixels = self.boot_palette_ppm(
+            'pc9821,pegc=on', name='pc9821-pegc-pal')
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 25),
+                         (119, 119, 119))
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 75),
+                         (255, 255, 255))
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 125),
+                         (51, 85, 102))
+
+        # The mode-switch IPL draws those 16-colour bands first,
+        # then switches to 256-colour mode and fills rows 0-49 and
+        # 110-149 of the packed framebuffer with entry 100.  The
+        # top band must now render through the 256-colour path at
+        # the packed entry's own 8-bit value -- not the grey the
+        # 16-colour phase drew there -- and rows the packed fill
+        # never touched render palette entry 0 (black), not the
+        # planar content.
+        width, _height, pixels = self.boot_palette_ppm(
+            'pc9821,pegc=on', ipl=self.MODE256_IPL,
+            name='pc9821-mode256')
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 25),
+                         (200, 100, 50))
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 75),
+                         (0, 0, 0))
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 125),
+                         (200, 100, 50))
+
+        # With brightness=150 the 256-colour bands move along the
+        # same display-side LUT as the 16-colour bands.
+        width, _height, pixels = self.boot_palette_ppm(
+            'pc9821,pegc=on,brightness=150', ipl=self.MODE256_IPL,
+            name='pc9821-mode256-bright150')
+        lifted = (self._brighten(200), self._brighten(100),
+                  self._brighten(50))
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 25),
+                         lifted)
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 75),
+                         (0, 0, 0))
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 125),
+                         lifted)
+
+        width, _height, pixels = self.boot_palette_ppm(
+            'pc9821,pegc=on,brightness=150',
+            name='pc9821-pegc-pal-bright150')
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 25),
+                         (self._brighten(119),) * 3)
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 75),
+                         (255, 255, 255))
+        self.assertEqual(self._ppm_pixel(width, pixels, 320, 125),
+                         (self._brighten(51), self._brighten(85),
+                          self._brighten(102)))
 
     def test_palette_machine_scale_pc9801(self):
         # pc9801 uses the same linear expansion as pc9821 (the

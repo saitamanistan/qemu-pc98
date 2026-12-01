@@ -113,6 +113,7 @@ struct Pc98MachineState {
     bool coregraph_enabled;
     bool smp_enabled;
     uint8_t memsw4;
+    uint32_t brightness;
 
     PortioList portio_list;
 };
@@ -171,6 +172,33 @@ static void pc98_machine_set_memsw4(Object *obj, Visitor *v,
     Pc98MachineState *pms = PC98_MACHINE(obj);
 
     visit_type_uint8(v, name, &pms->memsw4, errp);
+}
+
+static void pc98_machine_get_brightness(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    Pc98MachineState *pms = PC98_MACHINE(obj);
+    uint32_t value = pms->brightness;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void pc98_machine_set_brightness(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    Pc98MachineState *pms = PC98_MACHINE(obj);
+    uint32_t value = pms->brightness;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value < 100 || value > 200) {
+        error_setg(errp, "brightness must be in the range 100-200");
+        return;
+    }
+    pms->brightness = value;
 }
 
 /*
@@ -503,6 +531,7 @@ static void pc98_devices_init(Pc98MachineState *pms)
                              pmc->pegc_post_compat,
                              pms->pegc_enabled,
                              pms->memsw4,
+                             pms->brightness,
                              &vga_regions);
 
     /*
@@ -672,6 +701,9 @@ static void pc98_machine_instance_init(Object *obj)
 
     /* Memory switch byte 3: the expansion sound board is in use. */
     pms->memsw4 = 0x08;
+
+    /* Display brightness: 100% leaves the rendering unmodified. */
+    pms->brightness = 100;
 }
 
 static void pc98_machine_reset(MachineState *machine, ResetType type)
@@ -748,6 +780,16 @@ static void pc98_class_init(ObjectClass *oc, const void *data)
         oc, "memsw4",
         "Memory switch byte 3, published at A3FEEh: the expansion-board "
         "switches (default: 08h, expansion sound board in use)");
+
+    object_class_property_add(oc, "brightness", "uint32",
+                              pc98_machine_get_brightness,
+                              pc98_machine_set_brightness,
+                              NULL, NULL);
+    object_class_property_set_description(
+        oc, "brightness",
+        "Display brightness in percent (100-200, default: 100): a "
+        "render-side gamma lift that does not affect guest state");
+
     pmc->has_pci = false;
     pmc->has_wab = true;
     pmc->has_coregraph = false;

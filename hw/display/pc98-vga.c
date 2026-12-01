@@ -189,6 +189,8 @@ struct VGAState {
     uint32_t palette_gfx8[8];
     uint32_t palette_gfx16[16];
     uint32_t palette_gfx256[256];
+    uint32_t brightness;
+    uint8_t bright_lut[256];
 
     uint8_t font[0x84000];
     uint8_t tvram[TVRAM_SIZE];
@@ -4220,6 +4222,36 @@ static inline uint32_t rgb_to_pixel(int depth, uint8_t r, uint8_t g, uint8_t b)
     }
 }
 
+/*
+ * Display brightness: a render-side gamma lift, like a monitor
+ * brightness knob.  It remaps only the pixel values produced from
+ * the palettes in update_palette(); guest-visible state (palette
+ * registers, VRAM contents) is never touched.  At 100% the
+ * transform is skipped entirely, so the output stays bit-exact.
+ * The curve lifts mid-tones while keeping black at 0 and full
+ * scale at 255, so highlights do not clip harshly.
+ */
+static void pc98_vga_build_bright_lut(VGAState *s)
+{
+    int i;
+
+    if (s->brightness == 100) {
+        for (i = 0; i < 256; i++) {
+            s->bright_lut[i] = i;
+        }
+        return;
+    }
+    for (i = 0; i < 256; i++) {
+        s->bright_lut[i] = lrint(255.0 * pow(i / 255.0,
+                                             100.0 / s->brightness));
+    }
+}
+
+static inline uint8_t brighten(VGAState *s, uint8_t v)
+{
+    return s->brightness == 100 ? v : s->bright_lut[v];
+}
+
 static void update_palette(VGAState *s)
 {
     const int depth = 32;
@@ -4230,6 +4262,9 @@ static void update_palette(VGAState *s)
         r = (i & 2) ? 0xff : 0;
         g = (i & 4) ? 0xff : 0;
         b = (i & 1) ? 0xff : 0;
+        r = brighten(s, r);
+        g = brighten(s, g);
+        b = brighten(s, b);
         s->palette_chr[i] = rgb_to_pixel(depth, r, g, b);
     }
     if (s->mode2[MODE2_256COLOR]) {
@@ -4237,6 +4272,9 @@ static void update_palette(VGAState *s)
             r = s->anapal[PALETTE_R][i];
             g = s->anapal[PALETTE_G][i];
             b = s->anapal[PALETTE_B][i];
+            r = brighten(s, r);
+            g = brighten(s, g);
+            b = brighten(s, b);
             s->palette_gfx256[i] = rgb_to_pixel(depth, r, g, b);
         }
     } else if (s->mode2[MODE2_16COLOR]) {
@@ -4255,6 +4293,9 @@ static void update_palette(VGAState *s)
             r *= 17;
             g *= 17;
             b *= 17;
+            r = brighten(s, r);
+            g = brighten(s, g);
+            b = brighten(s, b);
             s->palette_gfx16[i] = rgb_to_pixel(depth, r, g, b);
         }
     } else {
@@ -4264,10 +4305,16 @@ static void update_palette(VGAState *s)
             r = (s->digipal[i] & 0x02) ? 0xff : 0;
             g = (s->digipal[i] & 0x04) ? 0xff : 0;
             b = (s->digipal[i] & 0x01) ? 0xff : 0;
+            r = brighten(s, r);
+            g = brighten(s, g);
+            b = brighten(s, b);
             s->palette_gfx8[lo[i]] = rgb_to_pixel(depth, r, g, b);
             r = (s->digipal[i] & 0x20) ? 0xff : 0;
             g = (s->digipal[i] & 0x40) ? 0xff : 0;
             b = (s->digipal[i] & 0x10) ? 0xff : 0;
+            r = brighten(s, r);
+            g = brighten(s, g);
+            b = brighten(s, b);
             s->palette_gfx8[hi[i]] = rgb_to_pixel(depth, r, g, b);
         }
     }
@@ -5334,6 +5381,7 @@ Pc98VgaState *pc98_vga_init(MemoryRegion *system_io, qemu_irq irq,
                             bool pegc_post_compat,
                             bool pegc_enabled,
                             uint8_t memsw4,
+                            uint32_t brightness,
                             Pc98VgaRegions *regions)
 {
     VGAState *s;
@@ -5342,6 +5390,8 @@ Pc98VgaState *pc98_vga_init(MemoryRegion *system_io, qemu_irq irq,
     s = g_malloc0(sizeof(VGAState));
     s->pegc_post_compat = pegc_post_compat;
     s->pegc_enabled = pegc_enabled;
+    s->brightness = brightness;
+    pc98_vga_build_bright_lut(s);
 
     /* font */
     font_init(s);

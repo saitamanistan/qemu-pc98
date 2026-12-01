@@ -20,12 +20,15 @@ typedef struct VGAState Pc98VgaState;
  * Create the PC-98 display subsystem: registers the I/O ports on
  * @system_io, creates the graphic console and the vsync timer (@irq is
  * the IRQ2 line).  Fills @regions with the VRAM MemoryRegions for the
- * board (pc98-mem) to map.
+ * board (pc98-mem) to map.  @brightness is a render-side brightness
+ * percentage (100-200); it remaps only the pixels produced for the
+ * display and never alters guest-visible state.
  */
 Pc98VgaState *pc98_vga_init(MemoryRegion *system_io, qemu_irq irq,
                             bool pegc_post_compat,
                             bool pegc_enabled,
                             uint8_t memsw4,
+                            uint32_t brightness,
                             Pc98VgaRegions *regions);
 
 /* Let a board-level monitor relay reuse and render the GDC console. */
