@@ -91,6 +91,19 @@ class PC98FddBootTest(QemuSystemTest):
         'ba0105b82a00effaf4ebfc'
         'ba0105b82b00effaf4ebfc')
 
+    # IPL for the SSG I/O-port test: select mixer register 7 and
+    # write 3Fh (tone/noise off, both I/O ports configured as input),
+    # then read port A (register 0Eh) and port B (register 0Fh)
+    # through the sound board ports 188h/18Ah.  With nothing wired
+    # to the ports the pin levels idle at the pulled-up FFh; the IPL
+    # exits 0x2a when both reads return FFh and 0x2b otherwise.
+    SSG_IPL = bytes.fromhex(
+        "faba8801b007eeba8a01b03fee"
+        "ba8801b00eeeba8a01ec3cff7519"
+        "ba8801b00feeba8a01ec3cff750b"
+        "ba0105b82a00effaf4ebfc"
+        "ba0105b82b00effaf4ebfc")
+
     # IPL that proves it ran by writing magic words at physical 0x70000,
     # then halts: mov ax,0x7000; mov ds,ax; mov word [0],0xb007;
     # mov word [2],0x9801; cli; hlt; jmp hlt
@@ -553,6 +566,33 @@ class PC98FddBootTest(QemuSystemTest):
         self.assertEqual(proc.returncode, (0x2b << 1) | 1,
                          'memsw4=0 did not reach the IPL:\n' + proc.stdout)
 
+    def test_compat_bios_ssg_port_idle(self):
+        # The SSG I/O ports on the sound board are inputs wired to
+        # the joystick connector; with nothing attached they must
+        # read back the pulled-up idle level FFh.  A core that
+        # returns the (reset-cleared) output latch instead makes
+        # every direction and trigger look permanently pressed.
+        self.boot_floppy("ssg-idle.raw", 1200 * 1024, ipl=self.SSG_IPL)
+        image = self.scratch_file("ssg-idle.raw")
+        proc = subprocess.run(
+            [self.qemu_bin,
+             "-M", "pc9821",
+             "-accel", "tcg",
+             "-display", "none",
+             "-monitor", "none",
+             "-serial", "none",
+             "-boot", "a",
+             "-audiodev", "none,id=snd",
+             "-device", "pc98-opna,audiodev=snd",
+             "-device", "isa-debug-exit,iobase=0x501,iosize=0x2",
+             "-drive", "if=floppy,format=raw,readonly=on,file=" + image],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+            check=False)
+        self.assertEqual(proc.returncode, self.DEBUG_EXIT_STATUS,
+                         "SSG I/O ports did not idle at FFh:\n" + proc.stdout)
 
 if __name__ == '__main__':
     QemuSystemTest.main()

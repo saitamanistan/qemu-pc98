@@ -67,6 +67,11 @@ extern "C"
     /* I/O Ctrl */
     uint8_t adr;
 
+    /* pin levels of the I/O ports A/B, driven from outside the chip;
+       read back instead of the output latch while the port is
+       configured as input (register 7 bit 6/7 clear) */
+    uint8_t io_in[2];
+
     /* output of channels */
     int16_t ch_out[3];
 
@@ -83,6 +88,7 @@ extern "C"
   void PSG_writeIO (PSG * psg, uint32_t adr, uint32_t val);
   uint8_t PSG_readReg (PSG * psg, uint32_t reg);
   uint8_t PSG_readIO (PSG * psg);
+  void PSG_setIoInput (PSG * psg, int port, uint8_t val);
   int16_t PSG_calc (PSG *);
   void PSG_setVolumeMode (PSG * psg, int type);
   uint32_t PSG_setMask (PSG *, uint32_t mask);

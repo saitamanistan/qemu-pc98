@@ -101,6 +101,9 @@ PSG_new (uint32_t clock, uint32_t rate)
     return NULL;
 
   PSG_setVolumeMode(psg, 0);
+  /* nothing attached to the I/O ports: pins idle at the pulled-up level */
+  psg->io_in[0] = 0xff;
+  psg->io_in[1] = 0xff;
   psg->clk = clock;
   psg->clk_div = 0;
   psg->rate = rate ? rate : 44100;
@@ -193,9 +196,23 @@ PSG_delete (PSG * psg)
   free (psg);
 }
 
+void
+PSG_setIoInput (PSG * psg, int port, uint8_t val)
+{
+  if (port == 0 || port == 1)
+    psg->io_in[port] = val;
+}
+
 uint8_t
 PSG_readIO (PSG * psg)
 {
+  /* Registers 14/15 are the I/O ports: a port configured as input
+     (register 7 bit 6 for port A, bit 7 for port B, both clear)
+     reads back the level on its pins, not the output latch. */
+  if (psg->adr == 14 && !(psg->reg[7] & 0x40))
+    return psg->io_in[0];
+  if (psg->adr == 15 && !(psg->reg[7] & 0x80))
+    return psg->io_in[1];
   return (uint8_t) (psg->reg[psg->adr]);
 }
 
