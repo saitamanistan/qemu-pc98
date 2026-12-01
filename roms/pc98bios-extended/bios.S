@@ -270,7 +270,12 @@ cold_start:
 	 * the hardware it subsequently probes.
 	 */
 	orb	$0x02, SYSTEM_FLAGS
-	movb	$0x01, 0x055c
+	/*
+	 * Publish the floppy unit map at 055Ch from the drives that actually
+	 * answer the controller.  A constant one-drive map makes guests treat
+	 * a second attached drive as absent and never access it at all.
+	 */
+	call	fdd_probe_units
 	movb	$0xff, 0x0493
 	movw	$0x0258, 0x0598
 	movb	$0xfe, 0x05a4		/* no pending FDC recalibrate result */
@@ -2412,6 +2417,47 @@ fdd_int1b_return:
 	popw	%ax
 	popw	%bp
 	iret
+
+/*
+ * POST probe for the floppy unit map published at 055Ch.
+ *
+ * SENSE DRIVE STATUS is answered by the controller for every unit,
+ * present or not: ST3's FAULT bit is set only when no drive is attached
+ * to the unit, and it does not depend on whether a medium is inserted.
+ * Poll all four units and record each one that answers without FAULT,
+ * so a drive that is empty at power-on is still published and a medium
+ * inserted into it later is accepted by guests.
+ */
+fdd_probe_units:
+	pushw	%ax
+	pushw	%bx
+	pushw	%cx
+	xorw	%bx, %bx		/* BH = unit being probed, BL = unit map */
+	movb	$0x01, %cl		/* CL = map bit for unit BH */
+1:
+	movb	%bh, %al		/* public unit, 1-MiB device class */
+	call	fdd_initialize
+	movb	$0x04, %al		/* SENSE DRIVE STATUS */
+	call	fdd_fifo_write
+	jc	2f
+	movb	%bh, %al		/* head 0, unit */
+	call	fdd_fifo_write
+	jc	2f
+	call	fdd_fifo_read		/* ST3 */
+	jc	2f
+	testb	$0x80, %al		/* FAULT: no drive on this unit */
+	jnz	2f
+	orb	%cl, %bl
+2:
+	incb	%bh
+	shlb	$1, %cl
+	cmpb	$0x04, %bh
+	jb	1b
+	movb	%bl, 0x055c
+	popw	%cx
+	popw	%bx
+	popw	%ax
+	ret
 
 /*
  * Configure the 1-MiB interface, select the requested drive's 1.44-MiB

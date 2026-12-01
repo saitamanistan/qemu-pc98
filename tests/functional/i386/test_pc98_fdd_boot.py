@@ -103,6 +103,14 @@ class PC98FddBootTest(QemuSystemTest):
         "ba8801b00feeba8a01ec3cff750b"
         "ba0105b82a00effaf4ebfc"
         "ba0105b82b00effaf4ebfc")
+    # IPL for the floppy unit-map test: POST publishes the map of
+    # attached floppy units at 055Ch.  The IPL exits 0x2a when the
+    # byte equals the expected map patched in at offset 9, and 0x2b
+    # otherwise.
+    UNITMAP_IPL = bytes.fromhex(
+        'fa31c08ed8803e5c0503750b'
+        'ba0105b82a00effaf4ebfc'
+        'ba0105b82b00effaf4ebfc')
 
     # IPL that proves it ran by writing magic words at physical 0x70000,
     # then halts: mov ax,0x7000; mov ds,ax; mov word [0],0xb007;
@@ -593,6 +601,60 @@ class PC98FddBootTest(QemuSystemTest):
             check=False)
         self.assertEqual(proc.returncode, self.DEBUG_EXIT_STATUS,
                          "SSG I/O ports did not idle at FFh:\n" + proc.stdout)
+    def boot_unit_map(self, expected, second_drive):
+        """Boot an IPL that checks the POST unit map at 055Ch.
+
+        second_drive is None (nothing attached to unit 1), 'media'
+        (an image attached to unit 1), or 'empty' (a drive attached
+        to unit 1 with no medium inserted).
+        """
+        ipl = bytearray(self.UNITMAP_IPL)
+        ipl[9] = expected
+        image = self.scratch_file('unitmap0.img')
+        with open(image, 'wb') as floppy:
+            floppy.truncate(2 * 77 * 8 * 1024)
+            floppy.write(ipl)
+        args = [self.qemu_bin,
+                '-M', 'pc9821',
+                '-accel', 'tcg',
+                '-display', 'none',
+                '-monitor', 'none',
+                '-serial', 'none',
+                '-boot', 'a',
+                '-device', 'isa-debug-exit,iobase=0x501,iosize=0x2',
+                '-drive', 'if=floppy,unit=0,format=raw,readonly=on,'
+                          f'file={image}']
+        if second_drive == 'media':
+            image1 = self.scratch_file('unitmap1.img')
+            with open(image1, 'wb') as floppy:
+                floppy.truncate(2 * 77 * 8 * 1024)
+            args += ['-drive', 'if=floppy,unit=1,format=raw,readonly=on,'
+                               f'file={image1}']
+        elif second_drive == 'empty':
+            args += ['-drive', 'if=floppy,unit=1,readonly=on']
+        proc = subprocess.run(args,
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT,
+                              text=True,
+                              timeout=10,
+                              check=False)
+        self.assertEqual(proc.returncode, self.DEBUG_EXIT_STATUS,
+                         'unit map differed from expectation:\n'
+                         + proc.stdout)
+
+    def test_compat_bios_fdd_unit_map_two_drives(self):
+        # With a drive attached to unit 1, POST must publish both
+        # units in the map at 055Ch, whether or not a medium is
+        # inserted yet; publishing a constant one-drive map leaves
+        # the second drive unreachable for guests.
+        self.boot_unit_map(0x03, 'media')
+        self.boot_unit_map(0x03, 'empty')
+
+    def test_compat_bios_fdd_unit_map_one_drive(self):
+        # With nothing attached to unit 1 the map keeps only unit 0.
+        self.boot_unit_map(0x01, None)
+
+
 
 if __name__ == '__main__':
     QemuSystemTest.main()
