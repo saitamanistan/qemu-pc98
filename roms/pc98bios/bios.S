@@ -2191,6 +2191,14 @@ fdd_int1b:
 	pushw	%ds
 	pushw	%es
 
+	/* The work area (FDD_XFER_*, FDD_FRAME_SAVE) is addressed
+	 * DS-relative; run the handler with DS=0 like the NEC BIOS.
+	 * The caller's DS is in the frame and is restored on return. */
+	pushw	%ax
+	xorw	%ax, %ax
+	movw	%ax, %ds
+	popw	%ax
+
 	movb	%ah, %al
 	andb	$0x0f, %al
 	cmpb	$0x03, %al
