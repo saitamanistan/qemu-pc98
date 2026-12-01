@@ -82,6 +82,15 @@ class PC98FddBootTest(QemuSystemTest):
         '8001800180018001'
         '8001ffff')
 
+    # IPL for the memory-switch test: read the switch byte
+    # published at A3FEEh (ES=A000h, offset 3FEEh) and exit 0x2a
+    # when it is 08h (the expansion sound board in use), 0x2b
+    # otherwise.
+    MEMSW_IPL = bytes.fromhex(
+        'fab800a08ec026a0ee3f3c08750b'
+        'ba0105b82a00effaf4ebfc'
+        'ba0105b82b00effaf4ebfc')
+
     # IPL that proves it ran by writing magic words at physical 0x70000,
     # then halts: mov ax,0x7000; mov ds,ax; mov word [0],0xb007;
     # mov word [2],0x9801; cli; hlt; jmp hlt
@@ -98,10 +107,10 @@ class PC98FddBootTest(QemuSystemTest):
             floppy.write(ipl or self.IPL)
         self.run_boot(image, fmt)
 
-    def run_boot(self, image, fmt):
-        proc = subprocess.run(
+    def boot_proc(self, image, fmt, machine='pc9821'):
+        return subprocess.run(
             [self.qemu_bin,
-             '-M', 'pc9821',
+             '-M', machine,
              '-accel', 'tcg',
              '-display', 'none',
              '-monitor', 'none',
@@ -114,6 +123,9 @@ class PC98FddBootTest(QemuSystemTest):
             text=True,
             timeout=10,
             check=False)
+
+    def run_boot(self, image, fmt):
+        proc = self.boot_proc(image, fmt)
 
         self.assertEqual(proc.returncode, self.DEBUG_EXIT_STATUS,
                          'PC-98 IPL did not report success:\n' + proc.stdout)
@@ -528,6 +540,18 @@ class PC98FddBootTest(QemuSystemTest):
         # IPL exits 0x2b.
         image = self.make_d88_positional('pc98-positional.d88')
         self.run_boot(image, 'd88')
+
+    def test_compat_bios_memsw_sound_byte(self):
+        # The memory switches are published in the text window at
+        # A3FE2h with a stride of 4; byte 3 (A3FEEh) carries the
+        # expansion-board switches.  The machine default publishes
+        # 08h there (the expansion sound board in use) and the IPL
+        # exits 0x2a; with memsw4=0 the same IPL exits 0x2b.
+        self.boot_floppy('memsw.raw', 1200 * 1024, ipl=self.MEMSW_IPL)
+        image = self.scratch_file('memsw.raw')
+        proc = self.boot_proc(image, 'raw', machine='pc9821,memsw4=0')
+        self.assertEqual(proc.returncode, (0x2b << 1) | 1,
+                         'memsw4=0 did not reach the IPL:\n' + proc.stdout)
 
 
 if __name__ == '__main__':

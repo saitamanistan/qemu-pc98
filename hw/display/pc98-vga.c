@@ -5316,6 +5316,7 @@ static const uint8_t memsw_default[] = {
 Pc98VgaState *pc98_vga_init(MemoryRegion *system_io, qemu_irq irq,
                             bool pegc_post_compat,
                             bool pegc_enabled,
+                            uint8_t memsw4,
                             Pc98VgaRegions *regions)
 {
     VGAState *s;
@@ -5332,6 +5333,12 @@ Pc98VgaState *pc98_vga_init(MemoryRegion *system_io, qemu_irq irq,
     for (i = 0; i < 16; i++) {
         s->tvram[0x3fe0 + (i << 1)] = memsw_default[i];
     }
+    /*
+     * Switch byte 3, at A3FEEh in the guest window, is the machine's
+     * memsw4 option: it carries the expansion-board switches, and its
+     * bit 3 marks the expansion sound board in use.
+     */
+    s->tvram[0x3fee] = memsw4;
 
     /* gdc */
     gdc_init(&s->gdc_chr, s, gdc_tvram_read, gdc_tvram_write);

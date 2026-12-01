@@ -30,6 +30,7 @@
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/core/boards.h"
 #include "hw/core/cpu.h"
 #include "hw/core/irq.h"
@@ -111,6 +112,7 @@ struct Pc98MachineState {
     bool pegc_enabled;
     bool coregraph_enabled;
     bool smp_enabled;
+    uint8_t memsw4;
 
     PortioList portio_list;
 };
@@ -150,6 +152,25 @@ static bool pc98_machine_get_coregraph(Object *obj, Error **errp)
 static void pc98_machine_set_coregraph(Object *obj, bool value, Error **errp)
 {
     PC98_MACHINE(obj)->coregraph_enabled = value;
+}
+
+static void pc98_machine_get_memsw4(Object *obj, Visitor *v,
+                                    const char *name, void *opaque,
+                                    Error **errp)
+{
+    Pc98MachineState *pms = PC98_MACHINE(obj);
+    uint8_t value = pms->memsw4;
+
+    visit_type_uint8(v, name, &value, errp);
+}
+
+static void pc98_machine_set_memsw4(Object *obj, Visitor *v,
+                                    const char *name, void *opaque,
+                                    Error **errp)
+{
+    Pc98MachineState *pms = PC98_MACHINE(obj);
+
+    visit_type_uint8(v, name, &pms->memsw4, errp);
 }
 
 /*
@@ -481,6 +502,7 @@ static void pc98_devices_init(Pc98MachineState *pms)
     pms->vga = pc98_vga_init(get_system_io(), x86ms->gsi[2],
                              pmc->pegc_post_compat,
                              pms->pegc_enabled,
+                             pms->memsw4,
                              &vga_regions);
 
     /*
@@ -647,6 +669,9 @@ static void pc98_machine_instance_init(Object *obj)
 
     /* Preserve the historical pc9821 device graph unless explicitly off. */
     pms->coregraph_enabled = true;
+
+    /* Memory switch byte 3: the expansion sound board is in use. */
+    pms->memsw4 = 0x08;
 }
 
 static void pc98_machine_reset(MachineState *machine, ResetType type)
@@ -714,6 +739,15 @@ static void pc98_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(
         oc, "pegc",
         "Enable PEGC (requires pc9821 and the QEMU compatibility BIOS)");
+
+    object_class_property_add(oc, "memsw4", "uint8",
+                              pc98_machine_get_memsw4,
+                              pc98_machine_set_memsw4,
+                              NULL, NULL);
+    object_class_property_set_description(
+        oc, "memsw4",
+        "Memory switch byte 3, published at A3FEEh: the expansion-board "
+        "switches (default: 08h, expansion sound board in use)");
 
     pmc->has_pci = false;
     pmc->has_wab = true;
