@@ -102,6 +102,7 @@
 	 * their stack inside the destination buffer, so the disk code cannot
 	 * rely on BP-relative frame slots during the data phase.
 	 */
+	.equ	FDD_POS,	0x05f6	/* per-unit current cylinder (4 bytes) */
 	.equ	FDD_XFER_UNIT,	0x05fa
 	.equ	FDD_XFER_SEEK,	0x05fb
 	.equ	FDD_XFER_MOVED,	0x05fc
@@ -199,6 +200,9 @@ cold_start:
 	movw	%ax, %fs
 	movw	%ax, %gs
 	movb	%al, POST_BOOT_POLICY
+	movw	$FDD_POS, %di
+	movw	$4, %cx
+	rep	stosb
 	movw	$TIMER_EVENT_DUE, %di
 	movw	$(2 + TIMER_EVENT_SLOT_SIZE * TIMER_EVENT_SLOT_COUNT), %cx
 	rep	stosb
@@ -2263,6 +2267,27 @@ fdd_int1b_init:
 	movb	-2(%bp), %al
 	call	fdd_initialize
 	jc	fdd_int1b_not_ready
+	/*
+	 * On the NEC BIOS, function 0 with the SEEK bit (AH=1xh) is
+	 * a seek to the cylinder in CL, not just an initialise:
+	 * PC-88 derived loaders position the drive this way and
+	 * then read with a C byte that only names the sector ID to
+	 * match.  Record the position; reads without the SEEK bit
+	 * are issued at it.
+	 */
+	movb	-1(%bp), %al		/* original AH */
+	andb	$0x1f, %al
+	cmpb	$0x10, %al		/* function 0 with SEEK bit? */
+	jne	fdd_int1b_success
+	movb	-6(%bp), %bl		/* original CL: cylinder */
+	xorb	%dh, %dh
+	movb	-2(%bp), %al
+	call	fdd_seek_track
+	jc	fdd_int1b_io_error
+	movb	-2(%bp), %al
+	andw	$3, %ax
+	movw	%ax, %si
+	movb	%bl, FDD_POS(%si)
 	jmp	fdd_int1b_success
 
 fdd_int1b_sense:
@@ -2297,6 +2322,10 @@ fdd_int1b_recalibrate:
 	movb	-2(%bp), %al
 	call	fdd_recalibrate
 	jc	fdd_int1b_io_error
+	movb	-2(%bp), %al
+	andw	$3, %ax
+	movw	%ax, %si
+	movb	$0, FDD_POS(%si)
 	jmp	fdd_int1b_success
 
 fdd_int1b_read_id:
@@ -2310,6 +2339,10 @@ fdd_int1b_read_id:
 	movb	-2(%bp), %al
 	call	fdd_seek_track
 	jc	fdd_int1b_io_error
+	movb	-2(%bp), %al
+	andw	$3, %ax
+	movw	%ax, %si
+	movb	%bl, FDD_POS(%si)
 1:
 	movb	-2(%bp), %al
 	call	fdd_read_id
@@ -4165,6 +4198,31 @@ fdd_read_impl:
 	popw	%bx
 	popw	%ax
 4:
+	/*
+	 * NEC drives are positional: a transfer runs at the position
+	 * left by the last seek (or by the previous transfer), and
+	 * its C byte only selects the sector ID to match.  Callers
+	 * with the SEEK bit position the drive by C, as before;
+	 * callers without it (PC-88 derived loaders) are issued at
+	 * the recorded position instead.  The issued head is
+	 * DH XOR AL bit 2 (NEC fdd_operate).
+	 */
+	pushw	%ax
+	pushw	%si
+	testb	$0x10, FDD_XFER_SEEK
+	jnz	1f
+	movb	FDD_XFER_UNIT, %al
+	andw	$3, %ax
+	movw	%ax, %si
+	movb	FDD_POS(%si), %bl	/* issue cylinder = position */
+1:
+	movb	FDD_XFER_UNIT, %al
+	andb	$4, %al
+	shrb	$2, %al
+	xorb	%al, %dh		/* effective head */
+	popw	%si
+	popw	%ax
+40:
 	testb	$0x10, FDD_XFER_SEEK
 	jz	5f
 	movb	FDD_XFER_UNIT, %al
@@ -4183,18 +4241,27 @@ fdd_read_impl:
 	/* Advance CHS according to the selected physical format. */
 	incb	%dl
 	cmpb	%ah, %dl
-	jbe	4b
+	jbe	40b
 	movb	$1, %dl
 	xorb	$1, %dh
 	testb	%dh, %dh
-	jnz	4b
+	jnz	40b
 	incb	%bl
-	jmp	4b
+	jmp	40b
 6:
 	jmp	8f
 7:
 	movb	$1, FDD_XFER_ERR
 8:
+	/* The transfer leaves the drive at the last cylinder used. */
+	pushw	%ax
+	pushw	%si
+	movb	FDD_XFER_UNIT, %al
+	andw	$3, %ax
+	movw	%ax, %si
+	movb	%bl, FDD_POS(%si)
+	popw	%si
+	popw	%ax
 	cmpb	$0, FDD_XFER_MOVED
 	je	9f
 	/* Put the frame back where the caller expects it. */
@@ -4351,6 +4418,31 @@ fdd_write_impl:
 	popw	%bx
 	popw	%ax
 4:
+	/*
+	 * NEC drives are positional: a transfer runs at the position
+	 * left by the last seek (or by the previous transfer), and
+	 * its C byte only selects the sector ID to match.  Callers
+	 * with the SEEK bit position the drive by C, as before;
+	 * callers without it (PC-88 derived loaders) are issued at
+	 * the recorded position instead.  The issued head is
+	 * DH XOR AL bit 2 (NEC fdd_operate).
+	 */
+	pushw	%ax
+	pushw	%si
+	testb	$0x10, FDD_XFER_SEEK
+	jnz	1f
+	movb	FDD_XFER_UNIT, %al
+	andw	$3, %ax
+	movw	%ax, %si
+	movb	FDD_POS(%si), %bl	/* issue cylinder = position */
+1:
+	movb	FDD_XFER_UNIT, %al
+	andb	$4, %al
+	shrb	$2, %al
+	xorb	%al, %dh		/* effective head */
+	popw	%si
+	popw	%ax
+40:
 	testb	$0x10, FDD_XFER_SEEK
 	jz	5f
 	movb	FDD_XFER_UNIT, %al
@@ -4369,18 +4461,27 @@ fdd_write_impl:
 	/* Advance CHS according to the selected physical format. */
 	incb	%dl
 	cmpb	%ah, %dl
-	jbe	4b
+	jbe	40b
 	movb	$1, %dl
 	xorb	$1, %dh
 	testb	%dh, %dh
-	jnz	4b
+	jnz	40b
 	incb	%bl
-	jmp	4b
+	jmp	40b
 6:
 	jmp	8f
 7:
 	movb	$1, FDD_XFER_ERR
 8:
+	/* The transfer leaves the drive at the last cylinder used. */
+	pushw	%ax
+	pushw	%si
+	movb	FDD_XFER_UNIT, %al
+	andw	$3, %ax
+	movw	%ax, %si
+	movb	%bl, FDD_POS(%si)
+	popw	%si
+	popw	%ax
 	cmpb	$0, FDD_XFER_MOVED
 	je	9f
 	/* Put the frame back where the caller expects it. */

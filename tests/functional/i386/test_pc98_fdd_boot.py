@@ -45,6 +45,21 @@ class PC98FddBootTest(QemuSystemTest):
         'b8e100abb8e100abb8e100abb8e100abb8e100abb8e100ab'
         'faf4ebfc')
 
+
+    # IPL for the positional-read test: INT 1Bh INITIALIZE with the
+    # SEEK bit (AH=10h, CL=1), then a read (AH=46h) whose C byte is 0
+    # and whose head is selected by AL bit 2 (AL=94h, DH=1).  It
+    # exits 0x2a when the buffer at 1500:0000 starts with "POSMAGIC"
+    # and 0x2b otherwise.  Assembled from positional-ipl.S (kept with
+    # the qemu-pc98 working notes); 89 bytes.
+    POS_IPL = bytes.fromhex(
+        'fa31c08ed0bc007cfbb410b090b101cd1b'
+        '7235b800158ec031edbb0004b503b100'
+        'b601b201b446b094cd1b721b84e475170'
+        'e1fbe510031ffb90800f3a67509ba0105'
+        'b82a00effaf4ba0105b82b00effaf4'
+        '504f534d41474943')
+
     # INT 18h AH=0Ah, fill a buffer at 0900:0000 with a size word and
     # a 32-byte box-outline pattern, register it as gaiji 7621h via
     # AH=1Ah, read it back via AH=14h into 0900:0100, then display the
@@ -450,6 +465,69 @@ class PC98FddBootTest(QemuSystemTest):
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+
+
+    def make_d88_positional(self, name):
+        """Build a D88 image for the positional-read test.
+
+        1024-byte sectors, 5 per track, 2 cylinders x 2 heads.  The
+        IPL sits at (0,0,1); the sector NEC semantics return for its
+        seek-then-read pattern, (1,0,1), starts with POSMAGIC, while
+        the CHS-addressed sector (0,1,1) and the unflipped-head
+        sector (1,1,1) carry decoys.
+        """
+        sector_size = 1024
+        header_size = 688
+        payloads = {
+            (0, 0, 1): self.POS_IPL,
+            (0, 1, 1): b'DECOY-T0',
+            (1, 0, 1): b'POSMAGIC',
+            (1, 1, 1): b'DECOY-H1',
+        }
+        offsets = []
+        tracks = []
+        pos = header_size
+        for c in range(2):
+            for h in range(2):
+                track = bytearray()
+                for r in range(1, 6):
+                    data = bytearray(sector_size)
+                    p = payloads.get((c, h, r))
+                    if p:
+                        data[0:len(p)] = p
+                    hdr = (bytes([c, h, r, 3]) +
+                           struct.pack('<H', 5) +
+                           bytes([0x40, 0, 0]) + b'\x00' * 5 +
+                           struct.pack('<H', sector_size))
+                    track += hdr + data
+                offsets.append(pos)
+                pos += len(track)
+                tracks.append(bytes(track))
+        while len(offsets) < 164:
+            offsets.append(0)
+        hdr = bytearray(header_size)
+        hdr[0:9] = b'QTEST-D88'
+        hdr[0x1a] = 0x20
+        struct.pack_into('<I', hdr, 0x1c, pos)
+        for i, off in enumerate(offsets):
+            struct.pack_into('<I', hdr, 0x20 + 4 * i, off)
+        image = self.scratch_file(name)
+        with open(image, 'wb') as f:
+            f.write(hdr)
+            for t in tracks:
+                f.write(t)
+        return image
+
+    def test_compat_bios_positional_read(self):
+        # PC-88 derived loaders treat INT 1Bh INITIALIZE with
+        # the SEEK bit (AH=10h) as a seek to CL and then read with a
+        # C byte that only names the sector ID to match; the NEC
+        # BIOS transfers at the seeked position with the head
+        # DH XOR AL bit 2.  A BIOS that instead passes the read's
+        # C/H straight to the FDC lands on a decoy sector and the
+        # IPL exits 0x2b.
+        image = self.make_d88_positional('pc98-positional.d88')
+        self.run_boot(image, 'd88')
 
 
 if __name__ == '__main__':
