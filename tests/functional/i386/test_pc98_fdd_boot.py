@@ -60,6 +60,23 @@ class PC98FddBootTest(QemuSystemTest):
         'b82a00effaf4ba0105b82b00effaf4'
         '504f534d41474943')
 
+    # IPL for the legacy-class test: set the floppy mode with
+    # AH=0Eh under the legacy 640-KiB device class (AL=5Fh) and
+    # check the 2DD mode byte at 05CAh, recalibrate with AL=00h,
+    # then read (1,0,1) with AH=56h/AL=00h and verify the sector
+    # starts with "LEGACY98".  Exits 0x2a on success, 0x2b on any
+    # failure.  Assembled from legacy-ipl.S (kept with the qemu-pc98
+    # working notes); 114 bytes.
+    LEGACY_IPL = bytes.fromhex(
+        'fa31c08ed0bc007c8ed8b85f0ecd1b72'
+        '5084e4754c803eca05fe7545b80007cd'
+        '1b723e84e4753ab800158ec031edbb00'
+        '01b501b101b600b201b80056cd1b7221'
+        '84e4751d31f6bf6a00b908002e8a0526'
+        '3804750d4647e2f4ba0105b82a00effa'
+        'f4ba0105b82b00effaf44c4547414359'
+        '3938')
+
     # INT 18h AH=0Ah, fill a buffer at 0900:0000 with a size word and
     # a 32-byte box-outline pattern, register it as gaiji 7621h via
     # AH=1Ah, read it back via AH=14h into 0900:0100, then display the
@@ -527,6 +544,71 @@ class PC98FddBootTest(QemuSystemTest):
         # C/H straight to the FDC lands on a decoy sector and the
         # IPL exits 0x2b.
         image = self.make_d88_positional('pc98-positional.d88')
+        self.run_boot(image, 'd88')
+
+
+    def make_d88_legacy(self, name):
+        """Build a D88 image for the legacy-device-class test.
+
+        256-byte sectors, 26 per track, 2 cylinders x 2 heads; the
+        media byte claims 2HD (0x20) as on the reference disk, while the
+        geometry comes from the sector headers.  The IPL sits at
+        (0,0,1); the sector its legacy-class read returns, (1,0,1),
+        starts with LEGACY98, and the decoys sit at (1,1,1) and
+        (0,1,1).
+        """
+        sector_size = 256
+        header_size = 688
+        payloads = {
+            (0, 0, 1): self.LEGACY_IPL,
+            (1, 0, 1): b'LEGACY98',
+            (1, 1, 1): b'DECOY-H1',
+            (0, 1, 1): b'DECOY-T0',
+        }
+        offsets = []
+        tracks = []
+        pos = header_size
+        for c in range(2):
+            for h in range(2):
+                track = bytearray()
+                for r in range(1, 27):
+                    data = bytearray(sector_size)
+                    p = payloads.get((c, h, r))
+                    if p:
+                        data[0:len(p)] = p
+                    hdr = (bytes([c, h, r, 1]) +
+                           struct.pack('<H', 26) +
+                           bytes([0x40, 0, 0]) + b'\x00' * 5 +
+                           struct.pack('<H', sector_size))
+                    track += hdr + data
+                offsets.append(pos)
+                pos += len(track)
+                tracks.append(bytes(track))
+        while len(offsets) < 164:
+            offsets.append(0)
+        hdr = bytearray(header_size)
+        hdr[0:9] = b'QTEST-D88'
+        hdr[0x1a] = 0x20
+        struct.pack_into('<I', hdr, 0x1c, pos)
+        for i, off in enumerate(offsets):
+            struct.pack_into('<I', hdr, 0x20 + 4 * i, off)
+        image = self.scratch_file(name)
+        with open(image, 'wb') as f:
+            f.write(hdr)
+            for t in tracks:
+                f.write(t)
+        return image
+
+    def test_compat_bios_legacy_floppy_classes(self):
+        # A legacy loader addresses the floppy with
+        # the legacy device classes: AH=0Eh (density/surface mode
+        # set) under AL=5Fh, then recalibrate and read under
+        # AL=00h.  A dispatcher that routes only the 10h/30h/70h/90h
+        # classes to the floppy handler hands those calls to the
+        # fixed-disk option ROM instead; the mode byte is never
+        # recorded, the read reports not-ready, and the loader
+        # retries forever.  The IPL exits 0x2b on any of these.
+        image = self.make_d88_legacy('pc98-legacy.d88')
         self.run_boot(image, 'd88')
 
 
