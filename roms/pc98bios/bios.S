@@ -103,6 +103,8 @@
 	 * rely on BP-relative frame slots during the data phase.
 	 */
 	.equ	FDD_POS,	0x05f6	/* per-unit current cylinder (4 bytes) */
+	.equ	FDD_MODE_2HD,	0x0493	/* NEC 1-MiB-class mode byte (AH=0Eh) */
+	.equ	FDD_MODE_2DD,	0x05ca	/* NEC 640-KiB-class mode byte (AH=0Eh) */
 	.equ	FDD_XFER_UNIT,	0x05fa
 	.equ	FDD_XFER_SEEK,	0x05fb
 	.equ	FDD_XFER_MOVED,	0x05fc
@@ -2163,7 +2165,10 @@ int1a_pci:
 /*
  * INT 1Bh disk dispatcher.
  *
- * AL=10h/30h/70h/90h names a floppy interface.  Fixed-disk requests retain
+ * AL=00h/10h/20h/30h/40h/50h/70h/90h names a floppy interface.  The
+ * 00h (normal), 20h (640-KiB) and 50h classes are the legacy device
+ * codes early FD loaders use for every call; NEC firmware serves
+ * them from the floppy BIOS as well.  Fixed-disk requests retain
  * the private option-ROM frame documented in ide.S.  The first floppy
  * increment implements INITIALIZE (AH low nibble 3), SENSE (4), and READ
  * (6), including both the PC-98 1.2-MiB and 1.44-MiB formats.
@@ -2181,9 +2186,17 @@ int1b:
 	cld
 	pushw	%ax
 	andb	$0xf0, %al
+	cmpb	$0x00, %al
+	je	1f
 	cmpb	$0x10, %al
 	je	1f
+	cmpb	$0x20, %al
+	je	1f
 	cmpb	$0x30, %al
+	je	1f
+	cmpb	$0x40, %al
+	je	1f
+	cmpb	$0x50, %al
 	je	1f
 	cmpb	$0x70, %al
 	je	1f
@@ -2266,6 +2279,8 @@ fdd_int1b:
 	je	fdd_int1b_read_id
 	cmpb	$0x0d, %al
 	je	fdd_int1b_format
+	cmpb	$0x0e, %al
+	je	fdd_int1b_mode_set
 	jmp	fdd_int1b_bad_command
 
 fdd_int1b_init:
@@ -4755,6 +4770,56 @@ int18_gaiji_register:
 	popw	%bx
 	popw	%ds
 	jmp	int18_return
+
+/*
+ * INT 1Bh AH=0Eh: set the floppy density/surface mode.
+ *
+ * NEC firmware keeps one mode byte per interface family: 0493h
+ * for the 1-MiB classes (10h/30h/40h/90h) and 05CAh for the
+ * 640-KiB classes (00h/20h/50h/70h); POST seeds both with 0FFh.
+ * With AH bit 7 set, the byte's high nibble (density) takes
+ * AH's low nibble; with it clear, the low nibble (surface)
+ * does.  The transfer path derives the medium geometry from
+ * the image itself, so the byte is bookkeeping, but early
+ * loaders issue this call before their
+ * transfers and must not be handed a bad-command error.
+ *
+ * Frame: -2(%bp) holds the caller's AL, -1(%bp) the caller's AH.
+ */
+fdd_int1b_mode_set:
+	movb	-2(%bp), %al		/* caller device class */
+	andb	$0xf0, %al
+	movw	$FDD_MODE_2DD, %si
+	cmpb	$0x10, %al
+	je	1f
+	cmpb	$0x30, %al
+	je	1f
+	cmpb	$0x40, %al
+	je	1f
+	cmpb	$0x90, %al
+	jne	2f
+1:
+	movw	$FDD_MODE_2HD, %si
+2:
+	movb	-1(%bp), %al		/* caller AH */
+	testb	$0x80, %al
+	jnz	3f
+	andb	$0x0f, %al		/* surface: low nibble */
+	movb	%al, %ah
+	movb	(%si), %al
+	andb	$0xf0, %al
+	orb	%ah, %al
+	movb	%al, (%si)
+	jmp	fdd_int1b_success
+3:
+	andb	$0x0f, %al		/* density: high nibble */
+	shlb	$4, %al
+	movb	%al, %ah
+	movb	(%si), %al
+	andb	$0x0f, %al
+	orb	%ah, %al
+	movb	%al, (%si)
+	jmp	fdd_int1b_success
 
 	.org	0x17ff0
 	ljmp	$BIOS_SEG, $0x0000
