@@ -1923,27 +1923,45 @@ gdc_slave_sync_400:
 	.byte	0x02, 0x4e, 0x07, 0x25, 0x87, 0x07, 0x90, 0x65
 
 /*
- * AH=43h -- load the eight packed digital-palette entries from UCW+4.
- * The four bytes map directly to the A8h/AAh/ACh/AEh hardware registers.
+ * AH=43h -- load the eight digital-palette entries from UCW+4.
+ * The four UCW bytes pack the colour numbers as (6,7), (4,5), (2,3),
+ * (0,1) in their high/low nibbles, while the A8h/AAh/ACh/AEh registers
+ * interleave them as (3,7), (1,5), (2,6), (0,4); the bytes therefore
+ * cannot be copied verbatim and are repacked nibble by nibble, the
+ * same way the NEC firmware does it.
  */
 int18_graph_palette:
 	pushw	%ax
 	pushw	%bx
+	pushw	%cx
 	pushw	%dx
-	addw	$4, %bx
+	movb	$4, %cl
 	movw	$GDC_PALETTE_0, %dx
-	movb	(%bx), %al
+	movb	6(%bx), %ah
+	movb	4(%bx), %al
+	shlb	%cl, %al
+	shrw	%cl, %ax
 	outb	%al, %dx
 	addw	$2, %dx
-	movb	1(%bx), %al
+	movb	7(%bx), %ah
+	movb	5(%bx), %al
+	shlb	%cl, %al
+	shrw	%cl, %ax
 	outb	%al, %dx
 	addw	$2, %dx
-	movb	2(%bx), %al
+	movb	4(%bx), %ah
+	movb	6(%bx), %al
+	shrb	%cl, %al
+	rolw	%cl, %ax
 	outb	%al, %dx
 	addw	$2, %dx
-	movb	3(%bx), %al
+	movb	5(%bx), %ah
+	movb	7(%bx), %al
+	shrb	%cl, %al
+	rolw	%cl, %ax
 	outb	%al, %dx
 	popw	%dx
+	popw	%cx
 	popw	%bx
 	popw	%ax
 	jmp	int18_return

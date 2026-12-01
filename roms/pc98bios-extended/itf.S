@@ -656,6 +656,16 @@ disp_init:
  * DS must already address this ROM.
  */
 pal_init:
+	/*
+	 * Select the sixteen-colour analog mode before loading its
+	 * palette: the palette ports route to the analog registers only
+	 * in this mode, and the table below is the palette the machine
+	 * is expected to run with.  Leaving the digital eight-colour
+	 * mode selected makes the table land in the digital registers
+	 * instead and paints graphics with the wrong palette.
+	 */
+	movb	$0x01, %al
+	outb	%al, $0x6a
 	movw	$pal_table, %si
 1:
 	cmpw	$pal_table_end, %si
