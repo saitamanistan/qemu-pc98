@@ -2227,10 +2227,19 @@ int1a_pci:
 /*
  * INT 1Bh disk dispatcher.
  *
- * AL=00h/10h/20h/30h/40h/50h/70h/90h names a floppy interface.  The
- * 00h (normal), 20h (640-KiB) and 50h classes are the legacy device
- * codes early FD loaders use for every call; NEC firmware serves
- * them from the floppy BIOS as well.  Fixed-disk requests retain
+ * AL=10h/20h/30h/40h/50h/70h/90h names a floppy interface.  The
+ * 20h (640-KiB) and 50h classes are the legacy device codes early
+ * FD loaders use for every call; NEC firmware serves them from
+ * the floppy BIOS as well.
+ *
+ * Class 00h is split by AH bit 4.  The fixed-disk boot chain
+ * (the DOS IPL and kernel) issues its INT 1Bh requests with
+ * class 00h and AH=06h (READ) or AH=46h (DMA READ), neither of
+ * which sets bit 4.  Legacy FD loaders use class 00h with
+ * AH=56h for READ, which sets bit 4.  Routing all of class 00h
+ * to the floppy handler breaks hard-disk boot (the kernel
+ * load fails); routing all of it to the fixed disk breaks the
+ * legacy loaders.  Fixed-disk requests retain
  * the private option-ROM frame documented in ide.S.  The first floppy
  * increment implements INITIALIZE (AH low nibble 3), SENSE (4), and READ
  * (6), including both the PC-98 1.2-MiB and 1.44-MiB formats.
@@ -2249,7 +2258,11 @@ int1b:
 	pushw	%ax
 	andb	$0xf0, %al
 	cmpb	$0x00, %al
-	je	1f
+	jne	2f
+	testb	$0x10, %ah
+	jnz	1f			/* class 00h + AH bit 4: legacy floppy */
+	jmp	3f			/* class 00h, bare AH: fixed disk */
+2:
 	cmpb	$0x10, %al
 	je	1f
 	cmpb	$0x20, %al
@@ -2264,6 +2277,7 @@ int1b:
 	je	1f
 	cmpb	$0x90, %al
 	je	1f
+3:
 	popw	%ax
 	pushw	%ds
 	pushw	%si
