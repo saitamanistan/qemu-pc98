@@ -34,7 +34,7 @@ reads.
 
 The branch boots floppy images in the D88, FDI and NFD formats
 (including 2DD disks with 256-byte sectors) as well as raw images,
-and hard-disk images over IDE.
+and hard-disk images over IDE and SASI.
 
 For interactive use there is a small GTK launcher in a companion
 repository,
@@ -140,6 +140,30 @@ does. Anything substantial is a new bank, not a bigger main body.
   separate pc98-basic-rom project and are deliberately not
   bundled here.
 
+### SASI hard disk
+
+- A `pc98-sasi` device models the early SASI hard-disk board
+  (I/O ports 80h/82h, DMA channel 0, IRQ 9) with its own free
+  BIOS ROM in the D0000h window.  The ROM claims INT 1Bh
+  classes 0 and 8 at POST and implements the full INT 1Bh
+  service (PIO and DMA transfers) for up to two units.
+- Attach drives with `-device pc98-sasi,drive0=<id>,drive1=<id>`
+  and give each unit its geometry with the `cylinders<N>`,
+  `heads<N>` and `sectors<N>` properties.  The device never
+  parses image headers itself; geometry comes from the image
+  header (the launcher fills it in for .hdi/.nhdi images).  A
+  `romfile` property can substitute another ROM image for the
+  bundled free one.
+- Transfers are byte offsets into the backing file, so disks
+  with 256-byte sectors work with their native geometry (for
+  example the standard 310-cylinder / 4-head / 33-sector
+  layout).  The IDE path only presents 512-byte sectors with a
+  fixed geometry and cannot boot such disks.
+- Both machine types boot and serve SASI disks: pc9821 through
+  its registration-table dispatch, and pc9801 through the
+  legacy dispatcher, which publishes the registered owner for
+  classes 0 and 8 instead of always naming the IDE ROM.
+
 ### Display and palette
 
 - The 16-colour analog palette conversion is linear (register value
@@ -186,6 +210,15 @@ cleanly and both compat-BIOS ROM images rebuild without errors.
   floppy form (AH=56h); the split described under BIOS above is the
   result, after which both the DOS boot and the legacy-class test
   pass.
+- SASI hard-disk checks: a 256-byte-sector hard-disk image
+  boots to its DOS prompt on both machine types through
+  `-device pc98-sasi`, and a file the guest writes in one boot
+  is read back in the next; the write/read behaviour and the
+  sense/geometry answers were compared against the reference
+  SASI implementation with no divergences.  With the SASI
+  change in, the functional suite passes 26/26 and the qtest
+  tally is unchanged at 39/41 (the same two pre-existing
+  failures).
 - Japanese input spot check: at the DOS prompt, Ctrl+XFER switches
   the resident NEC AI conversion driver into Japanese mode (its
   status line appears on the 25th row), roman-letter input produces
