@@ -134,17 +134,6 @@ does. Anything substantial is a new bank, not a bigger main body.
   instead of stopping at the ROM BASIC stub prompt.
   (from the uncommitted basic-boot worktree)
 
-- The BASIC bank itself is now a clean-room N88-BASIC(86)-
-  compatible interpreter (the pc98-basic-rom project): the
-  tokenized program format, LIST/RUN and the core language
-  statements, on top of the measured cold start (segment-0060
-  work-area publication, RAM-copy bootstrap) and the INT C6h
-  resident-system handover above, with the files-prompt fallback
-  when nothing is resident.  The built 32 KiB bank is checked in
-  as basic-image.bin with basic.S reduced to a thin link wrapper,
-  the same pattern as the checked-in pc98font.bin; the interpreter
-  source lives in its own repository.
-
 ### Display and palette
 
 - The 16-colour analog palette conversion is linear (register value
@@ -181,10 +170,6 @@ cleanly and both compat-BIOS ROM images rebuild without errors.
   failures (`opna/pcm-fifo-irq` and `vvfat98/boot-layout`) fail
   identically on the unmodified base build; they are pre-existing
   and were not introduced by this consolidation.
-- Bundled BASIC bank checks: with the interpreter bank above
-  installed, the BASIC boot handover functional test passes, a
-  tokenized-program floppy boots to LIST/RUN output on the text
-  screen, and the DOS hard-disk boot below still reaches DOS.
 - DOS hard-disk boot smoke test: a DOS hard-disk image boots to its
   menu and to a command prompt.  This check caught a real regression
   during consolidation: the legacy floppy-class routing originally
