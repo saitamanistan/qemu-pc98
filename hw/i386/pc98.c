@@ -57,6 +57,7 @@
 #include "hw/isa/isa.h"
 #include "hw/misc/pc98-sys.h"
 #include "hw/scsi/pc98-scsi.h"
+#include "hw/scsi/pc98-sasi.h"
 #include "hw/pci/pci.h"
 #include "hw/core/sysbus.h"
 #include "hw/timer/i8254-pc98.h"
@@ -585,6 +586,14 @@ static void pc98_devices_init(Pc98MachineState *pms)
     if (drive_get_max_bus(IF_SCSI) >= 0) {
         pc98_scsi_init(isa_bus, pms->mem);
     }
+
+    /*
+     * PC-98 SASI hard-disk interface.  The board is created only when
+     * the user asks for it (-device pc98-sasi), so publish the memory
+     * controller for the device model to register its option ROM
+     * window when the board is realised.
+     */
+    pc98_sasi_set_mem(pms->mem);
 
     /*
      * Window Accelerator Board (Cirrus GD5426 behind the NEC LSI).
