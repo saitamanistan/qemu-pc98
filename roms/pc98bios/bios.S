@@ -2282,6 +2282,11 @@ int1a_pci:
  * the private option-ROM frame documented in ide.S.  The first floppy
  * increment implements INITIALIZE (AH low nibble 3), SENSE (4), and READ
  * (6), including both the PC-98 1.2-MiB and 1.44-MiB formats.
+ *
+ * The segment the frame is published with is the IDE ROM's
+ * D800h, unless the POST registration table names another
+ * owner for class 0 or 8 (int1b_legacy_target): a ROM that
+ * claims a fixed-disk class at POST serves it at runtime too.
  */
 int1b:
 	/*
@@ -2333,7 +2338,10 @@ int1b:
 	xorw	%bx, %bx
 	movw	%bx, %ds
 	movw	$0x0018, 0x04ac
-	movw	$0xd800, 0x04ae
+	call	int1b_legacy_target
+	nop
+	nop
+	nop
 	popw	%bx
 	popw	%ds
 	jmp	int1b_rom_frame
@@ -5168,6 +5176,44 @@ int1b_rom_frame:
 	call	select_ide_rom
 int1b_rom_frame_jump:
 	ljmp	*0x04ac
+
+/*
+ * PC-9801 legacy dispatch helper: publish the fixed-disk service
+ * segment in the 04ACh dispatch cell.  The IDE ROM segment D800h
+ * is the default, exactly as the legacy dispatcher has always
+ * published it.  For classes 0 and 8 only, the POST registration
+ * table at 0000:04B0h is also consulted: when a different option
+ * ROM claimed the class there (a SASI board at D000h, say), that
+ * owner's segment is published instead, so the ROM that claimed
+ * a fixed-disk class at POST is the one that serves it at
+ * runtime.  Any other class, an unclaimed class, and a class the
+ * IDE ROM owns all keep the D800h default, byte for byte.
+ * Entered with DS=0000h and AL holding the caller's device code;
+ * every register is preserved.
+ */
+int1b_legacy_target:
+	pushw	%ax
+	pushw	%bx
+	movw	$0xd800, 0x04ae		/* default: the IDE ROM */
+	xorw	%bx, %bx
+	movb	%al, %bl
+	shrb	$4, %bl			/* BL = device class */
+	cmpb	$0x00, %bl
+	je	1f
+	cmpb	$0x08, %bl
+	jne	2f
+1:
+	movb	0x04b0(%bx), %al	/* AL = owning ROM segment high byte */
+	cmpb	$0xd8, %al
+	je	2f			/* the IDE ROM owns it: keep the default */
+	testb	%al, %al
+	jz	2f			/* unclaimed: keep the default */
+	movb	$0x00, 0x04ae
+	movb	%al, 0x04af
+2:
+	popw	%bx
+	popw	%ax
+	ret
 
 	.org	0x17ff0
 	ljmp	$BIOS_SEG, $0x0000
