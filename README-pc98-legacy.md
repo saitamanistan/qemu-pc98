@@ -30,6 +30,22 @@ generated-font graphic characters, the 24+1 text partition support,
 the memory-switch sound byte machine property and the SSG idle-port
 reads.
 
+## Firmware ROM sets
+
+Use the standard ROM set from `roms/pc98bios`. It is staged into
+QEMU's default firmware directory, so the launcher, `run-pc98.sh` and
+the functional tests all run it without any `-L` option; it is the
+set this branch is developed and verified against.
+
+The `roms/pc98bios-extended` tree is a mirror of the same BIOS
+sources (identical linker script and blob sizes) staged into the
+`pc-bios/pc98bios-extended/` subdirectory; it is used only when that
+directory is passed explicitly with `-L`. Despite the name it is not
+a different or newer BIOS. Treat `roms/pc98bios` as the source of
+truth: make BIOS changes there, mirror them into the extended tree,
+and rebuild the blobs in both trees (`make qemu-blobs`), so the two
+do not drift apart.
+
 ## Changes included
 
 ### Keyboard, Japanese input and FEP
