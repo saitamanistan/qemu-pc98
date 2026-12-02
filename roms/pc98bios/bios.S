@@ -67,6 +67,7 @@
 	.equ	BASIC_BANK_SELECT, 0xe4
 	.equ	BASIC_THUNK,	0x0800
 	.equ	SCSI_ROM_SEG,	0xd200
+	.equ	SASI_ROM_SEG,	0xd000
 
 	.equ	KB_BUF,		0x0502
 	.equ	KB_BUF_END,	0x0522
@@ -378,6 +379,16 @@ cold_start:
 	movw	$PCI_ROM_SELECT, %dx
 	movb	$0x01, %al
 	outb	%al, %dx
+	/*
+	 * The port write above gates the C-Bus option ROMs in on the
+	 * PCI machines.  Run the SASI board's install entry before the
+	 * IDE ROM install entry, so the SASI ROM claims the fixed-disk
+	 * classes 0 and 8 first when a SASI disk is attached.  The
+	 * board's initialisation is deferred until after the IDE
+	 * initialisation below (see sasi_rom_init).  Without the board
+	 * the signature check fails and POST is unaffected.
+	 */
+	call	sasi_rom_install
 	lcall	$0xd800, $0x000c
 #endif
 	/*
@@ -391,6 +402,16 @@ cold_start:
 	movw	$0x04d8, %bx
 	lcall	$0xd800, $0x000c
 	lcall	$0xd800, $0x000f
+
+	/*
+	 * Initialise the SASI board only now: the IDE initialisation
+	 * above rewrites the low nibble of the drive bitmap at 055Dh
+	 * wholesale, so the units the SASI INITIALIZE publishes would
+	 * not survive it.  Its install entry already ran at the
+	 * gate-in point, ahead of the IDE install, to claim the
+	 * fixed-disk classes.
+	 */
+	call	sasi_rom_init
 
 	/*
 	 * Keyboard and the slave cascade.  Keep IRQ0 masked here, matching the
@@ -446,6 +467,17 @@ boot_retry:
 	lcall	$0xd800, $0x0015
 	cmpb	$0, POST_BOOT_POLICY
 	jne	boot_failed
+	/*
+	 * Try the SASI board's drives before the SCSI board: its boot
+	 * entry returns at once for a unit INITIALIZE did not publish.
+	 */
+	call	sasi_rom_present
+	jnc	sasi_boot_done
+	movb	$0x0a, %al
+	lcall	$SASI_ROM_SEG, $0x0015
+	movb	$0x0b, %al
+	lcall	$SASI_ROM_SEG, $0x0015
+sasi_boot_done:
 	call	scsi_rom_present
 	jnc	boot_failed
 	movb	$0x0c, %al		/* recognised SCSI fixed-disk class */
@@ -3854,6 +3886,53 @@ fixed_disk_int1b_entry:
 int1b_option_chain:
 	jmp	int1b
 	.ascii	"Q98"
+
+/*
+ * SASI option-ROM gate helpers, islanded here because the main
+ * BIOS body has no room before the fixed-address entries above.
+ *
+ * The board's ROM is a conventional C-Bus option ROM at D0000h,
+ * with the 55h AAh signature at offset 9, an install entry at
+ * offset 0Ch and an initialisation entry at offset 0Fh.  The
+ * install entry takes BX pointing at the main BIOS template
+ * cell, like the IDE ROM's; its one report byte there is
+ * overwritten by the IDE install later in the same POST.  BX is
+ * preserved around it so the caller's POST state is unchanged.
+ * Initialisation installs the board's IRQ 9 handler and
+ * publishes its units through the INITIALIZE service.
+ */
+sasi_rom_install:
+	call	sasi_rom_present
+	jnc	1f
+	pushw	%bx
+	movw	$0x04d8, %bx
+	lcall	$SASI_ROM_SEG, $0x000c
+	popw	%bx
+1:
+	ret
+
+sasi_rom_init:
+	call	sasi_rom_present
+	jnc	1f
+	lcall	$SASI_ROM_SEG, $0x000f
+1:
+	ret
+
+sasi_rom_present:
+	pushw	%ax
+	pushw	%es
+	movw	$SASI_ROM_SEG, %ax
+	movw	%ax, %es
+	cmpw	$0xaa55, %es:0x0009
+	jne	1f
+	stc
+	jmp	2f
+1:
+	clc
+2:
+	popw	%es
+	popw	%ax
+	ret
 
 	/*
 	 * Plug and Play BIOS bi-modal runtime entry at FD80:1800h.
