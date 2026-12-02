@@ -13,7 +13,7 @@ QEMU_BLOB_DIR ?= $(abspath $(SRC_DIR)../../pc-bios)
 CFLAGS  := -m16 -march=i486 -ffreestanding -Wall -Werror -Os -fno-pie
 LDFLAGS := -nostdlib -Wl,--build-id=none,-T,$(SRC_DIR)bank.lds,-m,elf_i386,-no-pie
 
-BANKS := pc98itf.bin pc98ide.bin pc98scsi.bin pc98pci.bin pc98bios.bin pc98basic.bin
+BANKS := pc98itf.bin pc98ide.bin pc98scsi.bin pc98sasi.bin pc98pci.bin pc98bios.bin pc98basic.bin
 UNIFONT_BDF := $(SRC_DIR)fonts/unifont_jp-17.0.04.bdf.gz
 
 all: $(BANKS)
@@ -47,6 +47,9 @@ pc98ide.bin: ide.img
 pc98scsi.bin: scsi.img
 	$(OBJCOPY) -O binary --pad-to 0x2000 --gap-fill 0xff $< $@
 
+pc98sasi.bin: sasi.img
+	$(OBJCOPY) -O binary --pad-to 0x2000 --gap-fill 0xff $< $@
+
 pc98pci.bin: pci.img
 	$(OBJCOPY) -O binary --pad-to 0x8000 --gap-fill 0xff $< $@
 
@@ -62,7 +65,7 @@ pc98basic.bin: basic.img
 
 # The generated font is checked in because its BDF input is not bundled.
 clean:
-	rm -f *.o *.img pc98itf.bin pc98ide.bin pc98scsi.bin pc98pci.bin pc98bios.bin
+	rm -f *.o *.img pc98itf.bin pc98ide.bin pc98scsi.bin pc98sasi.bin pc98pci.bin pc98bios.bin
 	rm -f pc98basic.bin
 
 .PHONY: all font qemu-blobs clean
