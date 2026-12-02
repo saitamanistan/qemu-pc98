@@ -1466,6 +1466,8 @@ int18:
 	je	int18_text_clear
 	cmpb	$0x1a, %ah
 	je	int18_gaiji_register
+	cmpb	$0x30, %ah
+	je	int18_crt_mode_set
 	cmpb	$0x31, %ah
 	je	int18_hires_status
 	cmpb	$0x40, %ah
@@ -5192,6 +5194,365 @@ int1b_legacy_target:
 	popw	%bx
 	popw	%ax
 	ret
+
+/*
+ * INT 18h AH=30h: set the CRT mode (the PC-9821 31-kHz / 256-colour
+ * extension), islanded with the other late BIOS services because the
+ * main body has no room left.  AL selects the horizontal rate (the
+ * value must be 08h-0Fh; bit 2 selects 31 kHz) and BH the screen
+ * (bits 5:4 select the 200/400/480-line class, bits 1:0 the screen
+ * variant).  A valid request reprograms both GDCs from the timing
+ * tables below, switches the analogue 256-colour flip-flops for the
+ * 480-line class, updates the CRT work-area bytes (053Ch, 054Dh,
+ * 0597h), and returns AH=05h with AL=BH=00h.  An invalid request
+ * changes nothing and returns AH=00h with AL=BH=01h; software that
+ * probes for the extension's presence with AL=BH=00h depends on
+ * that answer, so the function must not be a silent no-op.
+ *
+ * The tables and the selection arithmetic reproduce the NEC
+ * firmware's behaviour: the master/slave SYNC streams, the cursor
+ * raster and the CRTC values are the ones the genuine BIOS
+ * programs for each class.
+ */
+	.org	0x17860
+
+int18_crt_mode_set:
+	pushw	%bx
+	pushw	%cx
+	pushw	%dx
+	pushw	%si
+	pushw	%di
+	movb	%al, %cl		/* CL = rate */
+	movb	%bh, %ch		/* CH = screen */
+	movb	%cl, %al
+	andb	$0xf8, %al
+	cmpb	$0x08, %al
+	jne	crt30_invalid
+	movb	%ch, %al
+	andb	$0xcc, %al
+	jnz	crt30_invalid
+	movb	%ch, %al
+	andb	$0x03, %al
+	cmpb	$0x03, %al
+	je	crt30_invalid
+	movb	%ch, %al
+	andb	$0x30, %al
+	cmpb	$0x30, %al
+	je	crt30_480
+	/* The 200/400-line classes reject screen variants 2 and 3. */
+	movb	%ch, %al
+	andb	$0x03, %al
+	cmpb	$0x02, %al
+	jae	crt30_invalid
+	/* Timing base by rate: 15 kHz default, 24 kHz, or 31 kHz. */
+	xorb	%dl, %dl		/* DL = CRT data index base */
+	xorb	%dh, %dh		/* DH = master SYNC index */
+	xorb	%bl, %bl		/* BL = slave SYNC index */
+	testb	$0x04, %cl
+	jz	1f
+	movb	$2, %dl
+	movb	$2, %dh
+	movb	$4, %bl
+	jmp	2f
+1:
+	testb	$0x40, CRT_GRAPH_MODE
+	jz	2f
+	movb	$2, %dl
+	movb	$1, %dh
+	movb	$2, %bl
+2:
+	/*
+	 * A split-screen request (BH bit 5) on a machine already
+	 * running the 80-word slave pitch keeps the alternate slave
+	 * timing; every other sub-480 request leaves 256-colour mode.
+	 */
+	testb	$0x20, %ch
+	jz	3f
+	testb	$0x04, CRT_GRAPH_MODE + 1
+	jz	3f
+	incb	%bl
+	xorb	%ah, %ah		/* AH bit 0: not the 480 class */
+	jmp	crt30_apply
+3:
+	call	crt30_analog_off
+	xorb	%ah, %ah
+	jmp	crt30_apply
+crt30_480:
+	testb	$0x0c, %cl
+	jz	crt30_invalid
+	movb	$4, %dl
+	movb	$3, %dh
+	movb	$1, %bl
+	call	crt30_analog_on
+	movb	$1, %ah			/* AH bit 0: the 480 class */
+crt30_apply:
+	/* Add the screen variant to the CRT data index (and, for the
+	 * 480 class, to the master SYNC index as well). */
+	movb	%ch, %al
+	andb	$0x03, %al
+	addb	%al, %dl
+	testb	$1, %ah
+	jz	1f
+	addb	%al, %dh
+1:
+	/* Horizontal rate select: 31 kHz when rate bit 2 is set. */
+	xorb	%al, %al
+	testb	$0x04, %cl
+	jz	1f
+	movb	$1, %al
+1:
+	pushw	%dx
+	movw	$0x09a8, %dx
+	outb	%al, %dx
+	popw	%dx
+	/* Publish the screen class in CRT_BIOS bits 1:0. */
+	movb	%ch, %al
+	shrb	$4, %al
+	andb	$0x03, %al
+	andb	$0xfc, 0x0597
+	orb	%al, 0x0597
+	/* CRT status flag: bit 0 = first screen, bit 4 = second. */
+	andb	$0xee, CRT_MODE
+	testb	$0x01, %ch
+	jnz	1f
+	orb	$0x01, CRT_MODE
+1:
+	testb	$0x02, %ch
+	jz	1f
+	orb	$0x10, CRT_MODE
+1:
+	/* PRXDUPD bit 2 records the 80-word slave pitch selection. */
+	testb	$0x01, %bl
+	jz	1f
+	orb	$0x04, CRT_GRAPH_MODE + 1
+	jmp	2f
+1:
+	andb	$0xfb, CRT_GRAPH_MODE + 1
+2:
+	/*
+	 * Pack the remaining screen-derived choices into AH: bit 1 =
+	 * the slave SCROLL start is the split screen at word 8000
+	 * (BH bits 5:4 == 01b); bit 2 = the mode-1 graphic bit and
+	 * the slave CSRFORM take their set values (only when BH bit 5
+	 * is clear on a 24-kHz CRT).
+	 */
+	andb	$0x01, %ah
+	movb	%ch, %al
+	andb	$0x30, %al
+	cmpb	$0x10, %al
+	jne	1f
+	orb	$0x02, %ah
+1:
+	testb	$0x20, %ch
+	jnz	1f
+	testb	$0x40, CRT_GRAPH_MODE
+	jz	1f
+	orb	$0x04, %ah
+1:
+	/* The slave clock flip-flops follow the slave timing parity. */
+	testb	$0x01, %bl
+	jz	1f
+	movb	$0x85, %al
+	outb	%al, $GDC_MODE_2
+	movb	$0x87, %al
+	outb	%al, $GDC_MODE_2
+	jmp	2f
+1:
+	movb	$0x84, %al
+	outb	%al, $GDC_MODE_2
+	movb	$0x86, %al
+	outb	%al, $GDC_MODE_2
+2:
+	pushw	%ax			/* preserve the packed choices */
+	/* Master (text) GDC: SYNC from the master table. */
+	movb	$0x0e, %al		/* SYNC */
+	outb	%al, $GDC_TEXT_CMD
+	movw	$(crt30_master_sync - FD80_FILE_BASE), %si
+	movzbw	%dh, %ax
+	shlw	$3, %ax
+	addw	%ax, %si
+	movw	$8, %cx
+1:
+	movb	%cs:(%si), %al
+	outb	%al, $GDC_TEXT_PARAM
+	incw	%si
+	loop	1b
+	/* Master SCROLL: zeroed. */
+	movb	$0x70, %al		/* SCROLL */
+	outb	%al, $GDC_TEXT_CMD
+	xorb	%al, %al
+	outb	%al, $GDC_TEXT_PARAM
+	outb	%al, $GDC_TEXT_PARAM
+	outb	%al, $GDC_TEXT_PARAM
+	outb	%al, $GDC_TEXT_PARAM
+	/* Master PITCH: 80 words. */
+	movb	$0x47, %al		/* PITCH */
+	outb	%al, $GDC_TEXT_CMD
+	movb	$80, %al
+	outb	%al, $GDC_TEXT_PARAM
+	/* Master CSRFORM from the CRT data table. */
+	movw	$(crt30_data - FD80_FILE_BASE), %si
+	movzbw	%dl, %ax
+	shlw	$2, %ax
+	addw	%ax, %si
+	movb	$0x4b, %al		/* CSRFORM */
+	outb	%al, $GDC_TEXT_CMD
+	movb	%cs:(%si), %al		/* raster */
+	outb	%al, $GDC_TEXT_PARAM
+	xorb	%al, %al
+	outb	%al, $GDC_TEXT_PARAM
+	movb	%cs:(%si), %al
+	shlb	$3, %al
+	addb	$3, %al
+	outb	%al, $GDC_TEXT_PARAM
+	/* CRTC registers from the same table row. */
+	pushw	%dx
+	movw	$0x0070, %dx
+	movb	%cs:1(%si), %al		/* pl */
+	outb	%al, %dx
+	movw	$0x0072, %dx
+	movb	%cs:2(%si), %al		/* bl */
+	outb	%al, %dx
+	movw	$0x0074, %dx
+	movb	%cs:3(%si), %al		/* cl */
+	outb	%al, %dx
+	movw	$0x0076, %dx
+	xorb	%al, %al		/* ssl */
+	outb	%al, %dx
+	movw	$0x0078, %dx
+	movb	$1, %al			/* sur */
+	outb	%al, %dx
+	movw	$0x007a, %dx
+	xorb	%al, %al		/* sdr */
+	outb	%al, %dx
+	popw	%dx
+	popw	%ax			/* restore the packed choices */
+	/* Slave (graphics) GDC: SYNC from the slave table. */
+	pushw	%ax
+	movb	$0x0e, %al		/* SYNC */
+	outb	%al, $GDC_GRAPH_CMD
+	movw	$(crt30_slave_sync - FD80_FILE_BASE), %si
+	movzbw	%bl, %ax
+	shlw	$3, %ax
+	addw	%ax, %si
+	movw	$8, %cx
+1:
+	movb	%cs:(%si), %al
+	outb	%al, $GDC_GRAPH_PARAM
+	incw	%si
+	loop	1b
+	popw	%ax
+	/* Slave SCROLL: start word and the pitch attribute bit. */
+	movb	$0x70, %al		/* SCROLL */
+	outb	%al, $GDC_GRAPH_CMD
+	xorb	%al, %al
+	testb	$0x02, %ah
+	jz	1f
+	movb	$0x40, %al
+1:
+	outb	%al, $GDC_GRAPH_PARAM
+	xorb	%al, %al
+	testb	$0x02, %ah
+	jz	1f
+	movb	$0x1f, %al
+1:
+	outb	%al, $GDC_GRAPH_PARAM
+	xorb	%al, %al
+	outb	%al, $GDC_GRAPH_PARAM
+	xorb	%al, %al
+	testb	$0x01, %bl
+	jz	1f
+	movb	$0x40, %al
+1:
+	outb	%al, $GDC_GRAPH_PARAM
+	/* Slave PITCH: 80 words on the odd timings, else 40. */
+	movb	$0x47, %al		/* PITCH */
+	outb	%al, $GDC_GRAPH_CMD
+	movb	$40, %al
+	testb	$0x01, %bl
+	jz	1f
+	movb	$80, %al
+1:
+	outb	%al, $GDC_GRAPH_PARAM
+	/* Slave CSRFORM and the mode-1 graphic bit. */
+	movb	$0x4b, %al		/* CSRFORM */
+	outb	%al, $GDC_GRAPH_CMD
+	xorb	%al, %al
+	testb	$0x04, %ah
+	jz	1f
+	movb	$1, %al
+1:
+	outb	%al, $GDC_GRAPH_PARAM
+	movb	$0x08, %al		/* mode-1 register 4 */
+	testb	$0x04, %ah
+	jz	1f
+	movb	$0x09, %al
+1:
+	outb	%al, $GDC_MODE_1
+	/* Success: AH=05h, AL=00h, BH=00h. */
+	popw	%di
+	popw	%si
+	popw	%dx
+	popw	%cx
+	popw	%bx
+	movw	$0x0500, %ax
+	xorb	%bh, %bh
+	jmp	int18_return
+crt30_invalid:
+	popw	%di
+	popw	%si
+	popw	%dx
+	popw	%cx
+	popw	%bx
+	movw	$0x0001, %ax		/* AH=00h, AL=01h */
+	movb	$0x01, %bh
+	jmp	int18_return
+
+crt30_analog_on:
+	movb	$0x07, %al		/* unlock extended mode writes */
+	outb	%al, $GDC_MODE_2
+	movb	$0x21, %al		/* enable packed 256-colour mode */
+	outb	%al, $GDC_MODE_2
+	movb	$0x69, %al		/* enable the 256-colour extension */
+	outb	%al, $GDC_MODE_2
+	movb	$0x06, %al		/* protect extended mode writes */
+	outb	%al, $GDC_MODE_2
+	orb	$0x80, CRT_GRAPH_MODE + 1
+	ret
+crt30_analog_off:
+	movb	$0x07, %al		/* unlock extended mode writes */
+	outb	%al, $GDC_MODE_2
+	movb	$0x20, %al		/* disable packed 256-colour mode */
+	outb	%al, $GDC_MODE_2
+	movb	$0x68, %al		/* disable the 256-colour extension */
+	outb	%al, $GDC_MODE_2
+	movb	$0x06, %al		/* protect extended mode writes */
+	outb	%al, $GDC_MODE_2
+	andb	$0x7f, CRT_GRAPH_MODE + 1
+	ret
+
+crt30_master_sync:
+	.byte	0x10, 0x4e, 0x07, 0x25, 0x0d, 0x0f, 0xc8, 0x94	/* 15 kHz */
+	.byte	0x10, 0x4e, 0x07, 0x25, 0x07, 0x07, 0x90, 0x65	/* 24 kHz */
+	.byte	0x10, 0x4e, 0x47, 0x0c, 0x07, 0x0d, 0x90, 0x89	/* 31 kHz */
+	.byte	0x10, 0x4e, 0x4b, 0x0c, 0x03, 0x06, 0xe0, 0x95	/* 480, 20 rows */
+	.byte	0x10, 0x4e, 0x4b, 0x0c, 0x03, 0x0b, 0xdb, 0x95	/* 480, 25 rows */
+	.byte	0x10, 0x4e, 0x4b, 0x0c, 0x03, 0x06, 0xe0, 0x95	/* 480, 30 rows */
+crt30_slave_sync:
+	.byte	0x02, 0x26, 0x03, 0x11, 0x86, 0x0f, 0xc8, 0x94	/* 15 kHz, low */
+	.byte	0x02, 0x4e, 0x4b, 0x0c, 0x83, 0x06, 0xe0, 0x95	/* 31 kHz, high */
+	.byte	0x02, 0x26, 0x03, 0x11, 0x83, 0x07, 0x90, 0x65	/* 24 kHz, low */
+	.byte	0x02, 0x4e, 0x07, 0x25, 0x87, 0x07, 0x90, 0x65	/* 24 kHz, mid */
+	.byte	0x02, 0x26, 0x41, 0x0c, 0x83, 0x0d, 0x90, 0x89	/* 31 kHz, low */
+	.byte	0x02, 0x4e, 0x47, 0x0c, 0x87, 0x0d, 0x90, 0x89	/* 31 kHz, mid */
+crt30_data:
+	.byte	0x09, 0x1f, 0x08, 0x08	/* raster, pl, bl, cl: 200 lines, 20 rows */
+	.byte	0x07, 0x00, 0x07, 0x08	/* 200 lines, 25 rows */
+	.byte	0x13, 0x1e, 0x11, 0x10	/* 400 lines, 20 rows */
+	.byte	0x0f, 0x00, 0x0f, 0x10	/* 400 lines, 25 rows */
+	.byte	0x17, 0x1c, 0x13, 0x10	/* 480 lines, 20 rows */
+	.byte	0x12, 0x1f, 0x11, 0x10	/* 480 lines, 25 rows */
+	.byte	0x0f, 0x00, 0x0f, 0x10	/* 480 lines, 30 rows */
 
 	.org	0x17ff0
 	ljmp	$BIOS_SEG, $0x0000
