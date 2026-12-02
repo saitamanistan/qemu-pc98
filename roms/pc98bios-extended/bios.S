@@ -116,6 +116,63 @@
 	movw	$BIOS_SEG, (4 * \number + 2)
 	.endm
 
+
+	/*
+	 * ROM BASIC area entry points at linear E8000h.
+	 *
+	 * The BASIC bank (bank 2) is visible only through the F8000h
+	 * window, while this main-BIOS image is permanently mapped at
+	 * E8000h, so a guest that far-jumps to the architectural BASIC
+	 * entries lands here first.  Each entry pages bank 2 in,
+	 * verifies the compatibility stub's signature, and enters the
+	 * matching stub entry (boot service 0000h, disk IPL 0003h,
+	 * INT 1Eh service 0006h).  Without the stub signature the
+	 * machine restores the BIOS bank and halts rather than
+	 * executing whatever else might occupy the bank.
+	 */
+	.org	0
+e800_basic_service:
+	.byte	0xeb, (e800_basic_svc - e800_basic_service - 2)
+e800_basic_direct:
+	.byte	0xeb, (e800_basic_dir - e800_basic_direct - 2)
+	.org	0x000a
+e800_basic_syscall:
+	.byte	0xeb, (e800_basic_sys - e800_basic_syscall - 2)
+
+e800_basic_svc:
+	movw	$0x0000, %si
+	jmp	e800_basic_enter
+e800_basic_dir:
+	movw	$0x0003, %si
+	jmp	e800_basic_enter
+e800_basic_sys:
+	movw	$0x0006, %si
+e800_basic_enter:
+	cli
+	movw	$ROM_BANK_PORT, %dx
+	movb	$BASIC_BANK_SELECT, %al
+	outb	%al, %dx
+	movw	$0xf800, %ax
+	movw	%ax, %ds
+	cmpw	$0x4350, 0x0040
+	jne	1f
+	cmpw	$0x3839, 0x0042
+	jne	1f
+	cmpw	$0x4142, 0x0044
+	jne	1f
+	cmpw	$0x3153, 0x0046
+	jne	1f
+	pushw	$0xf800
+	pushw	%si
+	lret
+1:
+	movw	$ROM_BANKFLIP_PORT, %dx
+	movb	$0x02, %al
+	outb	%al, %dx
+2:
+	hlt
+	jmp	2b
+
 	/*
 	 * QEMU fills this otherwise-unused area with an Intel MPS 1.4 floating
 	 * pointer and configuration table when pc9821 SMP is selected.

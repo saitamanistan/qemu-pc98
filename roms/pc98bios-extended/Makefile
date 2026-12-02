@@ -55,6 +55,10 @@ pc98bios.bin: bios.img
 
 pc98basic.bin: basic.img
 	$(OBJCOPY) -O binary --pad-to 0x8000 --gap-fill 0xff $< $@
+	# The original firmware's boot service verifies that the
+	# 32 KiB bank sums to 0 (mod 256); adjust the final pad
+	# byte so the built bank satisfies the same check.
+	python3 -c 'import sys; p = sys.argv[1]; d = bytearray(open(p, "rb").read()); d[-1] = (d[-1] - sum(d)) % 256; open(p, "wb").write(d)' $@
 
 # The generated font is checked in because its BDF input is not bundled.
 clean:

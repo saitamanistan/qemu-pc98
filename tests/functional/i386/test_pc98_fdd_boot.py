@@ -226,6 +226,25 @@ class PC98FddBootTest(QemuSystemTest):
         'b800a88ec0bf0013b90064b064f3aa'
         'faf4ebfd')
 
+    # IPL for the BASIC boot test: copy a small resident program
+    # (embedded at offset 1Eh) to segment 1200h, then far-jump to
+    # the ROM BASIC area entry E800:0002.  The program's load image
+    # starts with a vector registration table that registers its
+    # INT C6h and INT B4h handlers, and the handlers walk the
+    # firmware through the boot sequence: service 002Dh (answering
+    # file count 2 in AL), INT B4h with BP = 1D00h, service 002Eh
+    # with the count stored at 0504h, and service 0000h, which
+    # exits 0x2a.  Any state mismatch exits 0x2b.  Assembled from
+    # basicboot-ipl.S (kept with the qemu-pc98 working notes);
+    # 192 bytes.
+    BASIC_IPL = bytes.fromhex(
+        'fa31c08ed0bc007c0e1fbe1e00b800128ec031ffb9a200f3a4ea020000e802000000c6000c00'
+        'b400890083ff2d740b83ff2e744b85ff745deb7b8cd883f86075748cc083f860756d8cd083f8'
+        '6075661e31c08ed8a1180383f80c7558a11a033d00127550a00005a82074491f813e00140010'
+        '7541813e101400167539b002cf2e803ebf0001752e803e04050275272ec606bf0002cf2e803e'
+        'bf00027518ba0105b82a00eff4ebfd81fd001d75082ec606bf0001cf1fba0105b82b00eff4eb'
+        'fd00')
+
     # IPL that proves it ran by writing magic words at physical 0x70000,
     # then halts: mov ax,0x7000; mov ds,ax; mov word [0],0xb007;
     # mov word [2],0x9801; cli; hlt; jmp hlt
@@ -1010,6 +1029,17 @@ class PC98FddBootTest(QemuSystemTest):
         # retries forever.  The IPL exits 0x2b on any of these.
         image = self.make_d88_legacy('pc98-legacy.d88')
         self.run_boot(image, 'd88')
+
+    def test_compat_bios_basic_boot_handover(self):
+        # A disk IPL that loads a resident program and far-jumps to
+        # E800:0002 expects the BASIC cold start to install the
+        # vectors from the program's registration table and to walk
+        # the boot sequence through the program's INT C6h services
+        # (002Dh, then INT B4h, then 002Eh and 0000h) in the BASIC
+        # work segment.  A firmware that leaves the E800 area
+        # unimplemented never reaches the program at all.
+        self.boot_floppy('basicboot.raw', 1200 * 1024,
+                         ipl=self.BASIC_IPL)
 
 
 if __name__ == '__main__':
