@@ -1336,6 +1336,20 @@ static uint32_t *gdc_get_address(GDCState *s, int ofs, uint32_t mask,
             ra |= s->ra[4 * i + 3] << 24;
             sad = (ra << 1) & mask;
             len = (ra >> 20) & 0x3ff;
+            if (len == 0 && rowheight == 0) {
+                /*
+                 * A graphics partition length of zero is the uPD7220
+                 * encoding for the maximum length: the 10-bit length
+                 * counter wraps, so the partition extends to the end
+                 * of the display area (NP21W's renderer underflows its
+                 * line counter the same way and is bounded only by the
+                 * visible line count).  Guests that program SAD=0 /
+                 * LAD=0 for a full-screen partition rely on this.
+                 * Treating zero as zero lines leaves the address table
+                 * unwritten, collapsing the display onto VRAM address 0.
+                 */
+                len = 1024;
+            }
             if (ofs == 2 && rowheight > 0) {
                 /*
                  * The text GDC stores the partition length in raster lines,
