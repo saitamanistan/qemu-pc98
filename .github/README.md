@@ -30,6 +30,20 @@ generated-font graphic characters, the 24+1 text partition support,
 the memory-switch sound byte machine property and the SSG idle-port
 reads.
 
+## Trying it out
+
+The branch boots floppy images in the D88, FDI and NFD formats
+(including 2DD disks with 256-byte sectors) as well as raw images,
+and hard-disk images over IDE.
+
+For interactive use there is a small GTK launcher in a companion
+repository,
+[qemu-pc98-launcher](https://github.com/saitamanistan/qemu-pc98-launcher):
+it starts the machine, swaps or ejects floppy images in a running
+guest, attaches a host folder as a shared drive, and toggles the
+options used most while testing (the sound board and its IRQ, the
+execution-speed limit, and BIOS call logging).
+
 ## Firmware ROM sets
 
 Use the standard ROM set from `roms/pc98bios`. It is staged into
