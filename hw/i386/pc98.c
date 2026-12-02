@@ -114,6 +114,7 @@ struct Pc98MachineState {
     bool smp_enabled;
     uint8_t memsw4;
     uint32_t brightness;
+    char *basic_rom;
 
     PortioList portio_list;
 };
@@ -199,6 +200,31 @@ static void pc98_machine_set_brightness(Object *obj, Visitor *v,
         return;
     }
     pms->brightness = value;
+}
+
+static void pc98_machine_get_basic_rom(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    Pc98MachineState *pms = PC98_MACHINE(obj);
+    char *value = g_strdup(pms->basic_rom ? pms->basic_rom : "");
+
+    visit_type_str(v, name, &value, errp);
+    g_free(value);
+}
+
+static void pc98_machine_set_basic_rom(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    Pc98MachineState *pms = PC98_MACHINE(obj);
+    char *value = NULL;
+
+    if (!visit_type_str(v, name, &value, errp)) {
+        return;
+    }
+    g_free(pms->basic_rom);
+    pms->basic_rom = value;
 }
 
 /*
@@ -543,6 +569,7 @@ static void pc98_devices_init(Pc98MachineState *pms)
                               pms->ide ? pc98_ide_connected(pms->ide) : 0,
                               pmc->has_pci, pmc->pegc_post_compat,
                               pms->pegc_enabled,
+                              pms->basic_rom,
                               pc98_vga_select_ems, pms->vga);
     if (pms->smp_enabled) {
         pc98_mem_install_mptable(pms->mem, pms->ioapic_id,
@@ -789,6 +816,16 @@ static void pc98_class_init(ObjectClass *oc, const void *data)
         oc, "brightness",
         "Display brightness in percent (100-200, default: 100): a "
         "render-side gamma lift that does not affect guest state");
+
+    object_class_property_add(oc, "basic-rom", "string",
+                              pc98_machine_get_basic_rom,
+                              pc98_machine_set_basic_rom,
+                              NULL, NULL);
+    object_class_property_set_description(
+        oc, "basic-rom",
+        "Path to a 32 KiB ROM BASIC image loaded as firmware bank 2, "
+        "replacing the bank the firmware search path supplies "
+        "(default: none, the bundled bank is used)");
 
     pmc->has_pci = false;
     pmc->has_wab = true;

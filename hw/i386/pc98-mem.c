@@ -932,7 +932,37 @@ static bool read_rom_image(const char *name, uint8_t *dest, int size)
     return ok;
 }
 
-static bool mem_load_firmware(Pc98MemState *s, uint8_t *buf)
+/*
+ * Load the BASIC ROM image named by the basic-rom machine property.
+ * Unlike read_rom_image() this takes an explicit path rather than a
+ * search-path file name, and the size must match exactly: a short or
+ * over-long file is a user error, not something to pad or truncate.
+ * What the bank contains is the caller's choice; no signature or
+ * checksum gate is applied here.
+ */
+static bool read_basic_rom_file(const char *path, uint8_t *dest)
+{
+    g_autofree gchar *contents = NULL;
+    g_autoptr(GError) gerr = NULL;
+    gsize length = 0;
+
+    if (!g_file_get_contents(path, &contents, &length, &gerr)) {
+        error_report("basic-rom: cannot read '%s': %s", path,
+                     gerr->message);
+        return false;
+    }
+    if (length != ROM_BASIC_BYTES) {
+        error_report("basic-rom: '%s' is %" G_GSIZE_FORMAT " bytes; "
+                     "a BASIC ROM image is exactly %d bytes",
+                     path, length, ROM_BASIC_BYTES);
+        return false;
+    }
+    memcpy(dest, contents, ROM_BASIC_BYTES);
+    return true;
+}
+
+static bool mem_load_firmware(Pc98MemState *s, uint8_t *buf,
+                              const char *basic_rom)
 {
     char name[32];
     uint32_t found = 0;
@@ -969,6 +999,16 @@ static bool mem_load_firmware(Pc98MemState *s, uint8_t *buf)
     if ((found & (7 << BANK_BIOS)) != (7 << BANK_BIOS) &&
         read_rom_image(ROM_BIOS_FILE, buf + OFF_BIOS, ROM_BIOS_BYTES)) {
         found |= (7 << BANK_BIOS);
+    }
+
+    /*
+     * An image named with the basic-rom machine property replaces
+     * bank 2 outright, whichever source supplied it above: the bank
+     * is a separate project's artifact, selected by the user rather
+     * than bundled with this firmware set.
+     */
+    if (basic_rom && !read_basic_rom_file(basic_rom, buf + OFF_BASIC)) {
+        return false;
     }
 
     if ((found & REQUIRED_BANKS) != REQUIRED_BANKS) {
@@ -1309,6 +1349,7 @@ Pc98MemState *pc98_mem_init(MemoryRegion *system_memory,
                             bool has_pci,
                             bool pegc_post_compat,
                             bool pegc_enabled,
+                            const char *basic_rom,
                             void (*ems_select)(void *opaque, uint32_t value),
                             void *ems_opaque)
 {
@@ -1332,7 +1373,7 @@ Pc98MemState *pc98_mem_init(MemoryRegion *system_memory,
     /* ROM blob */
     buf = g_malloc(ROM_IMAGE_BYTES);
     memset(buf, 0xff, ROM_IMAGE_BYTES);
-    if (!mem_load_firmware(s, buf)) {
+    if (!mem_load_firmware(s, buf, basic_rom)) {
         error_report("could not load PC-9821 BIOS "
                      "(pc98bank*.bin or pc98itf.bin+pc98bios.bin; use -L)");
         exit(1);

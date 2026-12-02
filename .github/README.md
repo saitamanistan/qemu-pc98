@@ -133,6 +133,12 @@ does. Anything substantial is a new bank, not a bigger main body.
   INT C6h/DI=0 execute), so machine-code BASIC-system disks boot
   instead of stopping at the ROM BASIC stub prompt.
   (from the uncommitted basic-boot worktree)
+- A `basic-rom` machine property (both machine types) names a
+  32 KiB ROM BASIC image file loaded as firmware bank 2 in place
+  of the bank the firmware search path supplies; without it the
+  bundled stub bank is used.  Interpreter banks are built by the
+  separate pc98-basic-rom project and are deliberately not
+  bundled here.
 
 ### Display and palette
 
