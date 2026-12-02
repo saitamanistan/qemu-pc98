@@ -2226,6 +2226,13 @@ int1a_pci:
 /*
  * INT 1Bh disk dispatcher.
  *
+ * The two machine types dispatch differently, and the entry
+ * selects between them at runtime with the PCI host-bridge probe
+ * (see pci_present): the firmwares they model diverged on exactly
+ * this point.  The PC-9821 path (int1b_genuine) is the genuine NEC
+ * two-stage scheme.  What follows here is the PC-9801 path, which
+ * keeps the fork's legacy routing.
+ *
  * AL=10h/20h/30h/40h/50h/70h/90h names a floppy interface.  The
  * 20h (640-KiB) and 50h classes are the legacy device codes early
  * FD loaders use for every call; NEC firmware serves them from
@@ -2254,6 +2261,8 @@ int1b:
 	 */
 	sti
 	cld
+	call	pci_present
+	jnz	int1b_genuine	/* PCI host bridge present: PC-9821 */
 	pushw	%ax
 	andb	$0xf0, %al
 	cmpb	$0x00, %al
@@ -2278,16 +2287,6 @@ int1b:
 	je	1f
 3:
 	popw	%ax
-	pushw	%ds
-	pushw	%si
-	pushw	%di
-	pushw	%es
-	pushw	%bp
-	pushw	%dx
-	pushw	%cx
-	pushw	%bx
-	pushw	%ax
-	movw	%sp, %bp
 	/*
 	 * The option-ROM ABI enters with DS=0000h.  Besides giving the disk
 	 * BIOS access to the work area, the NEC dispatcher publishes the
@@ -2296,12 +2295,15 @@ int1b:
 	 * real-mode mapper.  boot_entry temporarily uses the same cell for the
 	 * IPL address, so it must not be left pointing at 1FC0:0000.
 	 */
+	pushw	%ds
+	pushw	%bx
 	xorw	%bx, %bx
 	movw	%bx, %ds
 	movw	$0x0018, 0x04ac
 	movw	$0xd800, 0x04ae
-	call	select_ide_rom
-	ljmp	$0xd800, $0x0018
+	popw	%bx
+	popw	%ds
+	jmp	int1b_rom_frame
 1:
 	popw	%ax
 	jmp	fdd_int1b
@@ -4934,6 +4936,137 @@ fdd_int1b_mode_set:
 	orb	%ah, %al
 	movb	%al, (%si)
 	jmp	fdd_int1b_success
+
+/*
+ * PC-9821 INT 1Bh support island.  The main BIOS body that starts
+ * at FD80_FILE_BASE ends at the fixed-address tables and has no
+ * room left, so the machine-type probe and the genuine dispatch
+ * live here, in the free tail of the fixed-address region.  They
+ * are reached only by call/jmp from the dispatcher, never by
+ * fall-through.
+ */
+	.org	0x17790
+
+/*
+ * Probe for the PCI host bridge, using configuration mechanism #1
+ * exactly as select_ide_rom does: the host-bridge config read
+ * returns all ones when the bridge is absent.  The fork's machine
+ * types map one-to-one onto that answer (pc9801 has no PCI bus;
+ * pc9821 always has one), making this the runtime machine-type
+ * test wherever the two firmwares diverge.  Returns with ZF set
+ * when the bridge is absent (pc9801) and clear when it is present
+ * (pc9821).  Every register is preserved; the pops do not disturb
+ * the flags left by the compare.
+ */
+pci_present:
+	pushl	%eax
+	pushw	%dx
+	movl	$0x80000000, %eax
+	movw	$PCI_CONF_ADDR, %dx
+	outl	%eax, %dx
+	movw	$PCI_CONF_DATA, %dx
+	inl	%dx, %eax
+	cmpl	$0xffffffff, %eax
+	popw	%dx
+	popl	%eax
+	ret
+
+/*
+ * PC-9821 INT 1Bh dispatch: the genuine NEC two-stage scheme.
+ *
+ * Stage 1 consults the registration table at 0000:04B0h, indexed
+ * by device class (AL >> 4).  A nonzero byte is the high byte of
+ * the segment of the disk ROM that claimed the class at POST (the
+ * IDE ROM claims classes 0 and 8; the SCSI ROM claims classes 2,
+ * 0Ah and 0Ch).  The call is forwarded to that ROM's entry at
+ * offset 18h through the 04ACh dispatch cell, under the standard
+ * saved-register frame (int1b_rom_frame).  AH plays no part in
+ * the routing.
+ *
+ * Stage 2 serves unclaimed classes from the built-in handler,
+ * decoding AL alone, as the NEC firmware does.  The classes the
+ * fork's floppy handler implements (10h/30h/70h/90h) are served
+ * by it; every other unclaimed class is rejected with AH=40h and
+ * CF set.  That includes class 00h for every AH when no disk ROM
+ * claimed it: the DOS boot chain is unaffected, because the IDE
+ * ROM claims class 0 at POST and stage 1 delivers its calls.
+ */
+int1b_genuine:
+	pushw	%bp
+	movw	%sp, %bp
+	pushw	%ax			/* BP-2: caller's AX */
+	pushw	%ds			/* BP-4 */
+	pushw	%bx			/* BP-6 */
+	xorw	%bx, %bx
+	movw	%bx, %ds		/* DS = 0: the BIOS work area */
+	movb	-2(%bp), %bl	/* caller's AL */
+	shrb	$4, %bl			/* BL = device class */
+	movb	0x04b0(%bx), %bl	/* BL = owning ROM segment high byte */
+	testb	%bl, %bl
+	jnz	int1b_genuine_rom
+	/* Unclaimed class: built-in decode on AL alone. */
+	movb	-2(%bp), %al
+	andb	$0xf0, %al
+	cmpb	$0x10, %al
+	je	int1b_genuine_fdd
+	cmpb	$0x30, %al
+	je	int1b_genuine_fdd
+	cmpb	$0x70, %al
+	je	int1b_genuine_fdd
+	cmpb	$0x90, %al
+	je	int1b_genuine_fdd
+	/* Reject like the genuine built-in handler: AH=40h, CF set. */
+	movb	$0x40, -1(%bp)
+	orw	$0x0001, 6(%bp)
+	popw	%bx
+	popw	%ds
+	popw	%ax
+	popw	%bp
+	iret
+int1b_genuine_fdd:
+	popw	%bx
+	popw	%ds
+	popw	%ax
+	popw	%bp
+	jmp	fdd_int1b
+int1b_genuine_rom:
+	movw	$0x0018, 0x04ac
+	movb	$0x00, 0x04ae
+	movb	%bl, 0x04af
+	popw	%bx
+	popw	%ds
+	popw	%ax
+	popw	%bp
+	jmp	int1b_rom_frame
+
+/*
+ * Build the standard saved-register frame the disk option ROMs
+ * expect (AX at BP+0, BX at BP+2, CX at BP+4, DX at BP+6, BP at
+ * BP+8, ES at BP+10, DI at BP+12, SI at BP+14, DS at BP+16; see
+ * int1b_entry in ide.S) and far-call the ROM whose entry the
+ * 04ACh dispatch cell publishes.  The D8000 window is banked, so
+ * select the IDE bank first when the target segment is D800h;
+ * permanently mapped ROM segments (the C-Bus SCSI ROM at D2000h)
+ * need no selection.
+ */
+int1b_rom_frame:
+	pushw	%ds
+	pushw	%si
+	pushw	%di
+	pushw	%es
+	pushw	%bp
+	pushw	%dx
+	pushw	%cx
+	pushw	%bx
+	pushw	%ax
+	movw	%sp, %bp
+	xorw	%bx, %bx
+	movw	%bx, %ds
+	cmpw	$0xd800, 0x04ae
+	jne	int1b_rom_frame_jump
+	call	select_ide_rom
+int1b_rom_frame_jump:
+	ljmp	*0x04ac
 
 	.org	0x17ff0
 	ljmp	$BIOS_SEG, $0x0000

@@ -92,6 +92,11 @@ class PC98FddBootTest(QemuSystemTest):
         'f4ba0105b82b00effaf44c4547414359'
         '3938')
 
+    # IPL for the fixed-disk boot tests: the IDE option ROM's boot
+    # entry requires the "IPL1" signature at offset 4 of the first
+    # sector; the code after it exits 0x2a via isa-debug-exit.
+    IDE_IPL = bytes.fromhex('eb06000049504c31ba0105b82a00effaf4ebfc')
+
     # INT 18h AH=0Ah, fill a buffer at 0900:0000 with a size word and
     # a 32-byte box-outline pattern, register it as gaiji 7621h via
     # AH=1Ah, read it back via AH=14h into 0900:0100, then display the
@@ -283,6 +288,34 @@ class PC98FddBootTest(QemuSystemTest):
 
         self.assertEqual(proc.returncode, self.DEBUG_EXIT_STATUS,
                          'PC-98 IPL did not report success:\n' + proc.stdout)
+
+    def boot_ide_proc(self, image, machine):
+        # Mirror the launcher's fixed-disk boot: both floppy drives
+        # attached empty and read-only, the image on IDE index 0,
+        # and no -boot flag (the firmware boot order decides).
+        return subprocess.run(
+            [self.qemu_bin,
+             '-M', machine,
+             '-accel', 'tcg',
+             '-display', 'none',
+             '-monitor', 'none',
+             '-serial', 'none',
+             '-device', 'isa-debug-exit,iobase=0x501,iosize=0x2',
+             '-drive', 'if=floppy,unit=0,readonly=on',
+             '-drive', 'if=floppy,unit=1,readonly=on',
+             '-drive', f'if=ide,index=0,format=raw,file={image}'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+            check=False)
+
+    def make_ide_image(self, name):
+        image = self.scratch_file(name)
+        with open(image, 'wb') as disk:
+            disk.truncate(20 * 1024 * 1024)
+            disk.write(self.IDE_IPL)
+        return image
 
     def make_d88(self, name, media, cyls, spt, ncode):
         """Build a minimal D88 image whose track 0 sector 1 is the IPL.
@@ -1027,8 +1060,45 @@ class PC98FddBootTest(QemuSystemTest):
         # fixed-disk option ROM instead; the mode byte is never
         # recorded, the read reports not-ready, and the loader
         # retries forever.  The IPL exits 0x2b on any of these.
+        # The legacy routing is the PC-9801 behaviour; PC-9821
+        # dispatches the genuine NEC way instead (see the next
+        # test), so this scenario is pinned to pc9801.
         image = self.make_d88_legacy('pc98-legacy.d88')
-        self.run_boot(image, 'd88')
+        proc = self.boot_proc(image, 'd88', machine='pc9801')
+        self.assertEqual(proc.returncode, self.DEBUG_EXIT_STATUS,
+                         'legacy floppy classes failed on pc9801:\n'
+                         + proc.stdout)
+
+    def test_compat_bios_pc9821_rejects_legacy_class00(self):
+        # The same legacy IPL on PC-9821: the genuine two-stage
+        # dispatcher consults the registration table first; with no
+        # fixed-disk ROM claiming class 0 in this configuration,
+        # the built-in stage rejects the class-00h mode-set call
+        # (AH=40h, CF set) and the IPL takes its failure exit
+        # instead of reaching the floppy handler.
+        image = self.make_d88_legacy('pc98-legacy-9821.d88')
+        proc = self.boot_proc(image, 'd88', machine='pc9821')
+        self.assertEqual(proc.returncode, (0x2b << 1) | 1,
+                         'legacy class 00h not rejected on pc9821:\n'
+                         + proc.stdout)
+
+    def test_compat_bios_ide_boot_pc9801(self):
+        # Fixed-disk boot on PC-9801: the IDE ROM claims class 0
+        # at POST and the IPL1-signed sector boots.
+        image = self.make_ide_image('pc98-ide-9801.raw')
+        proc = self.boot_ide_proc(image, 'pc9801')
+        self.assertEqual(proc.returncode, self.DEBUG_EXIT_STATUS,
+                         'IDE boot failed on pc9801:\n' + proc.stdout)
+
+    def test_compat_bios_ide_boot_pc9821(self):
+        # Fixed-disk boot on PC-9821, where INT 1Bh dispatch is
+        # the genuine two-stage scheme: the boot chain's class-00h
+        # calls reach the IDE ROM through its registration-table
+        # claim, so the IPL1-signed sector boots the same way.
+        image = self.make_ide_image('pc98-ide-9821.raw')
+        proc = self.boot_ide_proc(image, 'pc9821')
+        self.assertEqual(proc.returncode, self.DEBUG_EXIT_STATUS,
+                         'IDE boot failed on pc9821:\n' + proc.stdout)
 
     def test_compat_bios_basic_boot_handover(self):
         # A disk IPL that loads a resident program and far-jumps to
