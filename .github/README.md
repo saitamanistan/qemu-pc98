@@ -60,6 +60,21 @@ truth: make BIOS changes there, mirror them into the extended tree,
 and rebuild the blobs in both trees (`make qemu-blobs`), so the two
 do not drift apart.
 
+## Development direction
+
+New BIOS-visible functionality goes into separate ROM banks, on
+the pattern of the existing IDE and SCSI ROMs: a bank implements
+its services behind the registration and dispatch mechanisms the
+BIOS already provides (such as the INT 1Bh registration table),
+and the main BIOS body stays limited to the core dispatch and the
+built-in handlers.
+
+The main BIOS body is effectively full (51 bytes of slack when
+this was written), so only small fixes and dispatch changes belong
+there; when overflow code is unavoidable it goes into the free
+tail region of the image, as the INT 1Bh machine-split change
+does. Anything substantial is a new bank, not a bigger main body.
+
 ## Changes included
 
 ### Keyboard, Japanese input and FEP
