@@ -663,6 +663,19 @@ pal_init:
 	 * is expected to run with.  Leaving the digital eight-colour
 	 * mode selected makes the table land in the digital registers
 	 * instead and paints graphics with the wrong palette.
+	 *
+	 * Restore the digital mode once the table is in.  The machine
+	 * comes up in the digital mode: the reference firmware leaves
+	 * it selected, the main BIOS loads the packed digital palette
+	 * through the same ports later in POST and expects the digital
+	 * routing, and eight-colour software assumes the digital mode
+	 * until it selects the analog mode itself.  With the analog
+	 * mode left selected, the digital load lands in the analog
+	 * bank instead (its first byte becomes the palette index and
+	 * the remaining bytes overwrite that entry's components), the
+	 * digital registers keep their reset values, and eight-colour
+	 * graphics render through the analog palette at whatever
+	 * intensity the values happen to give.
 	 */
 	movb	$0x01, %al
 	outb	%al, $0x6a
@@ -680,6 +693,8 @@ pal_init:
 	outb	%al, $PAL_BLUE
 	jmp	1b
 2:
+	movb	$0x00, %al
+	outb	%al, $0x6a
 	ret
 
 	/* entry, green, red, blue -- the standard PC-98 sixteen colours */
