@@ -103,6 +103,7 @@
 #define PC98_LEGACY_IOAPIC_ID  4
 #define PC98_A20_LATCH_PORT    0x00f2
 #define PC98_A20_COMMAND_PORT  0x00f6
+#define PC98_MEMSW_BASE        0x000a3fe0
 
 #define PC98_COREGRAPH_CONTROL_INDEX 0x0faa
 #define PC98_COREGRAPH_CONTROL_DATA  0x0fab
@@ -253,6 +254,41 @@ static void test_pc9821_smp_mptable(void)
 static void test_pc9821_smp_mptable_8(void)
 {
     test_pc9821_smp_mptable_count(8);
+}
+
+static void test_pc9821_memsw(void)
+{
+    static const uint8_t factory[8] = {
+        0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6e,
+    };
+    QTestState *qts;
+    unsigned i;
+
+    qts = qtest_init("-machine pc9821 -nodefaults -display none");
+    for (i = 0; i < ARRAY_SIZE(factory); i++) {
+        g_assert_cmphex(qtest_readb(qts, PC98_MEMSW_BASE + i * 4), ==,
+                        0xe1);
+        g_assert_cmphex(qtest_readb(qts, PC98_MEMSW_BASE + i * 4 + 2), ==,
+                        factory[i]);
+    }
+    qtest_writeb(qts, PC98_MEMSW_BASE + 2, 0xaa);
+    g_assert_cmphex(qtest_readb(qts, PC98_MEMSW_BASE + 2), ==, factory[0]);
+    qtest_quit(qts);
+
+    qts = qtest_init("-machine pc9821,memsw=0x8877665544332211 "
+                     "-nodefaults -display none");
+    for (i = 0; i < 8; i++) {
+        g_assert_cmphex(qtest_readb(qts, PC98_MEMSW_BASE + i * 4 + 2), ==,
+                        0x11 + i * 0x11);
+    }
+    qtest_quit(qts);
+
+    qts = qtest_init("-machine pc9821,memsw4=0xaa -nodefaults -display none");
+    for (i = 0; i < 8; i++) {
+        g_assert_cmphex(qtest_readb(qts, PC98_MEMSW_BASE + i * 4 + 2), ==,
+                        i == 3 ? 0xaa : factory[i]);
+    }
+    qtest_quit(qts);
 }
 
 static void test_pc9821_timestamp_byte_access(void)
@@ -2614,6 +2650,8 @@ int main(int argc, char **argv)
                    test_pc9821_smp_mptable);
     qtest_add_func("/pc98/pc9821/smp-mptable-8",
                    test_pc9821_smp_mptable_8);
+    qtest_add_func("/pc98/pc9821/memsw",
+                   test_pc9821_memsw);
     qtest_add_func("/pc98/pc9821/timestamp-byte-access",
                    test_pc9821_timestamp_byte_access);
     qtest_add_func("/pc98/pc9821/smp-a20-gate",

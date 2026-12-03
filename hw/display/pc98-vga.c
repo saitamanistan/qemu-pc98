@@ -5421,15 +5421,10 @@ PC98_VGA_MMIO_OPS(vram_b0000);
 PC98_VGA_MMIO_OPS(vram_e0000);
 PC98_VGA_MMIO_OPS(pegc_post);
 
-static const uint8_t memsw_default[] = {
-    0xe1, 0x48, 0xe1, 0x05, 0xe1, 0x0c, 0xe1, 0x00,
-    0xe1, 0x01, 0xe1, 0x40, 0xe1, 0x00, 0xe1, 0x00,
-};
-
 Pc98VgaState *pc98_vga_init(MemoryRegion *system_io, qemu_irq irq,
                             bool pegc_post_compat,
                             bool pegc_enabled,
-                            uint8_t memsw4,
+                            uint64_t memsw,
                             uint32_t brightness,
                             Pc98VgaRegions *regions)
 {
@@ -5445,16 +5440,11 @@ Pc98VgaState *pc98_vga_init(MemoryRegion *system_io, qemu_irq irq,
     /* font */
     font_init(s);
 
-    /* memory switch */
-    for (i = 0; i < 16; i++) {
-        s->tvram[0x3fe0 + (i << 1)] = memsw_default[i];
+    /* Memory-switch bytes sit at A3FE2h + 4n, with E1h between them. */
+    for (i = 0; i < 8; i++) {
+        s->tvram[0x3fe0 + (i << 2)] = 0xe1;
+        s->tvram[0x3fe2 + (i << 2)] = memsw >> (i << 3);
     }
-    /*
-     * Switch byte 3, at A3FEEh in the guest window, is the machine's
-     * memsw4 option: it carries the expansion-board switches, and its
-     * bit 3 marks the expansion sound board in use.
-     */
-    s->tvram[0x3fee] = memsw4;
 
     /* gdc */
     gdc_init(&s->gdc_chr, s, gdc_tvram_read, gdc_tvram_write);
