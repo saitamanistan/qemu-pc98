@@ -521,10 +521,53 @@ static uint32_t pc98_dipsw_read(Pc98SysState *s, uint32_t addr)
     }
 }
 
+static bool pc98_dipsw_write(Pc98SysState *s, uint32_t addr, uint32_t value)
+{
+    uint8_t data = value;
+
+    switch (addr) {
+    case 0x841e:
+    case 0x851e:
+    case 0x861e:
+    case 0x871e:
+    case 0x8e1e:
+        break;
+    default:
+        return false;
+    }
+
+    /* DIP switch writes with a parity error are ignored. */
+    if (__builtin_parity((unsigned int)data) == 0) {
+        return true;
+    }
+
+    switch (addr) {
+    case 0x841e:
+        s->dipsw1 = (s->dipsw1 & 0x03) | (data & 0xfc);
+        break;
+    case 0x851e:
+        s->dipsw2 = (s->dipsw2 & 0x10) | (data & 0xef);
+        break;
+    case 0x861e:
+        s->dipsw3 = (s->dipsw3 & 0x80) | (data & 0x7f);
+        break;
+    case 0x871e:
+        s->dipsw2 = (s->dipsw2 & ~0x10) | ((data & 0x20) >> 1);
+        break;
+    case 0x8e1e:
+        s->dipsw3 = (s->dipsw3 & ~0x80) | ((data & 0x10) << 3);
+        break;
+    }
+    return true;
+}
+
 static void pc98_sdip_write(void *opaque, uint32_t addr, uint32_t value)
 {
     Pc98SysState *s = opaque;
 
+    if (pc98_dipsw_write(s, addr, value)) {
+        return;
+    }
     s->sdip[sdip_index(s, addr)] = value;
 }
 
@@ -691,9 +734,9 @@ static void pc98_sys_realize(DeviceState *dev, Error **errp)
 
 static const Property pc98_sys_properties[] = {
     DEFINE_PROP_BOOL("sysclock-5mhz", Pc98SysState, sysclock_5mhz, true),
-    DEFINE_PROP_UINT8("dipsw1", Pc98SysState, dipsw1, 0x7c),
-    DEFINE_PROP_UINT8("dipsw2", Pc98SysState, dipsw2, 0xce),
-    DEFINE_PROP_UINT8("dipsw3", Pc98SysState, dipsw3, 0xde),
+    DEFINE_PROP_UINT8("dipsw1", Pc98SysState, dipsw1, 0x3e),
+    DEFINE_PROP_UINT8("dipsw2", Pc98SysState, dipsw2, 0x73),
+    DEFINE_PROP_UINT8("dipsw3", Pc98SysState, dipsw3, 0x7b),
 };
 
 static void pc98_sys_class_init(ObjectClass *klass, const void *data)

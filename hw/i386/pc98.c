@@ -773,7 +773,7 @@ static void pc98_machine_instance_init(Object *obj)
     pms->memsw4 = 0x08;
 
     /* NP21W's default DIP switch banks, packed SW1 in the low byte. */
-    pms->dipsw = 0x00dece7c;
+    pms->dipsw = 0x007b733e;
 
     /* Display brightness: 100% leaves the rendering unmodified. */
     pms->brightness = 100;
@@ -860,7 +860,7 @@ static void pc98_class_init(ObjectClass *oc, const void *data)
                               NULL, NULL);
     object_class_property_set_description(
         oc, "dipsw",
-        "Three DIP switch bytes packed as 0x00SW3SW2SW1 (default: 00dece7c)");
+        "Three DIP switch bytes packed as 0x00SW3SW2SW1 (default: 007b733e)");
 
     object_class_property_add(oc, "brightness", "uint32",
                               pc98_machine_get_brightness,
