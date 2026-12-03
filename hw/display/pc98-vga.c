@@ -4648,11 +4648,12 @@ static void render_gfx_screen(VGAState *s)
         }
         if (s->mode1[MODE1_200LINE]) {
             /* 200-line mode: stretch each source line over two
-             * display lines, as the CRT does. */
-            memcpy(dest, dest - 640, 640);
-            dest += 640;
-            y++;
-        } else if ((s->gdc_gfx.cs[0] & 0x1f) == 1) {
+             * display lines, as the CRT does.  Only the mode-1
+             * flip-flop selects this: the graphics GDC's CSRFORM
+             * lines-per-row field does not stretch scanout on the
+             * uPD7220 (the BIOS default value 1 is programmed by
+             * guests that display a full 400-line picture, and
+             * stretching here would halve their vertical content). */
             memcpy(dest, dest - 640, 640);
             dest += 640;
             y++;
