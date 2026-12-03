@@ -40,6 +40,7 @@
 
 bool pc98_kbd_fep_active;
 bool pc98_kbd_ctrl_xfer;
+bool pc98_kbd_fep_tracked;
 
 /*
  * Alt has no PC-98 counterpart.  Track it so Alt + the top-left key can
@@ -259,13 +260,16 @@ static void kbd_set_guest_shift(Pc98KbdState *s, bool on)
 /*
  * Ctrl+XFER toggles the FEP.  Remember the new state, and that a toggle
  * happened during the current Ctrl press, so the display can keep the old
- * row until Ctrl is released.
+ * row until Ctrl is released.  From the first toggle on, the tracked
+ * state is known to match the guest FEP, which the display relies on
+ * for FEPs that leave their status row behind when they switch off.
  */
 static void pc98_kbd_note_fep_toggle(Pc98KbdState *s, uint8_t code, bool down)
 {
     if (down && s->ctrl_down && code == 0x35) {
         pc98_kbd_fep_active = !pc98_kbd_fep_active;
         pc98_kbd_ctrl_xfer = true;
+        pc98_kbd_fep_tracked = true;
     }
 }
 
@@ -657,6 +661,7 @@ static void pc98_kbd_reset(DeviceState *dev)
     s->pending_valid = false;
     pc98_kbd_fep_active = false;
     pc98_kbd_ctrl_xfer = false;
+    pc98_kbd_fep_tracked = false;
     memset(s->sent_code, 0, sizeof(s->sent_code));
 
     s->cfg_phase = CFG_AWAIT_MODE;
