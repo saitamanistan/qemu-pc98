@@ -469,7 +469,7 @@ static void test_pc9821_pegc_selection(void)
      * framebuffer at both of the real machine's linear apertures.
      */
     qts = qtest_init(
-        "-machine pc9821 -m 16M -nodefaults -display none");
+        "-machine pc9821,pegc=off -m 16M -nodefaults -display none");
     qtest_outb(qts, PC98_MODE_FF2, 0x07);
     qtest_outb(qts, PC98_MODE_FF2, 0x21);
     qtest_outb(qts, PC98_MODE_STATUS, 0x0a);
@@ -492,9 +492,9 @@ static void test_pc9821_pegc_selection(void)
     g_assert_cmphex(qtest_readb(qts, PC98_PEGC_HIGH_ALIAS), !=, 0x77);
     qtest_quit(qts);
 
-    /* PEGC is opt-in: the default releases 15--16 MiB as ordinary RAM. */
+    /* An explicit pegc=off releases 15--16 MiB as ordinary RAM. */
     qts = qtest_init(
-        "-machine pc9821 -m 16M -nodefaults -display none");
+        "-machine pc9821,pegc=off -m 16M -nodefaults -display none");
     qtest_outb(qts, PC98_SYS16M_CTRL, 0x04);
     g_assert_cmphex(qtest_inb(qts, PC98_SYS16M_CTRL), ==, 0x04);
     g_assert_cmphex(qtest_readb(qts, PC98_BIOS_MEMSIZE), ==, 0x78);
@@ -502,9 +502,12 @@ static void test_pc9821_pegc_selection(void)
     g_assert_cmphex(qtest_readb(qts, PC98_PEGC_APERTURE), ==, 0x5a);
     qtest_quit(qts);
 
-    /* Full PEGC owns the system-space hole and acknowledges its modes. */
+    /*
+     * Full PEGC is the pc9821 default: it owns the system-space hole
+     * and acknowledges its modes.
+     */
     qts = qtest_init(
-        "-machine pc9821,pegc=on -m 16M -nodefaults -display none");
+        "-machine pc9821 -m 16M -nodefaults -display none");
     qtest_outb(qts, PC98_SYS16M_CTRL, 0x04);
     g_assert_cmphex(qtest_inb(qts, PC98_SYS16M_CTRL), ==, 0x00);
     g_assert_cmphex(qtest_readb(qts, PC98_BIOS_MEMSIZE), ==, 0x70);

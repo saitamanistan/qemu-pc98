@@ -735,6 +735,16 @@ static void pc98_machine_instance_init(Object *obj)
     /* Preserve the historical pc9821 device graph unless explicitly off. */
     pms->coregraph_enabled = true;
 
+    /*
+     * A PC-9821 always carries the PEGC, so default it on for the
+     * machine classes that support it: a 256-colour guest must be able
+     * to select the mode without an explicit machine property.  An
+     * explicit -M pegc=off is applied after instance init and still
+     * wins.  pc98_mem_init keeps rejecting the combination with a
+     * stock ROM, whose POST path pegc_post_compat serves instead.
+     */
+    pms->pegc_enabled = PC98_MACHINE_GET_CLASS(pms)->supports_pegc;
+
     /* Memory switch byte 3: the expansion sound board is in use. */
     pms->memsw4 = 0x08;
 
