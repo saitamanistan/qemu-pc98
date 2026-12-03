@@ -3153,7 +3153,7 @@ fdd_boot:
 	movb	%ah, %bh		/* BH = N, BL = C = 0 */
 	xorw	%dx, %dx
 	incb	%dl			/* DH = H = 0, DL = R = 1 */
-	movw	$0x1fc0, %ax
+	movw	$0x1fe0, %ax
 	movw	%ax, %es
 	xorw	%di, %di
 	movw	%cx, %si		/* bytes to store */
@@ -3161,21 +3161,14 @@ fdd_boot:
 	call	fdd_read_one
 	jc	fdd_boot_failed
 
-fdd_boot_12m_loaded:
-	xorw	%ax, %ax
-	movw	%ax, %ds
-	movb	$0x90, BOOT_DEVICE
-	movw	$0x1fc0, %ax
-	movw	%ax, %ds
-	movw	$0x0090, %ax
-	cli
-	ljmp	$0x1fc0, $0x0000
+	movb	$0x90, %al
+	jmp	fdd_boot_enter
 
 fdd_boot_144m:
 	movb	$0x30, %al
 	call	fdd_initialize
 	jc	fdd_boot_failed
-	movw	$0x07c0, %ax
+	movw	$0x1fe0, %ax
 	movw	%ax, %es
 	xorw	%di, %di
 	xorw	%bx, %bx
@@ -3186,12 +3179,32 @@ fdd_boot_144m:
 	movb	$18, %ah
 	call	fdd_read_one
 	jc	fdd_boot_failed
+	movb	$0x30, %al
+	/* fall through to the common IPL entry */
+
+	/*
+	 * Enter the floppy IPL with the register state the stock firmware
+	 * provides: the IPL is loaded at 1FE0:0000, DS and ES are 0000h so
+	 * the IPL reads the BIOS work area (BOOT_DEVICE at 0584h and its
+	 * neighbours) through them, the remaining general registers are
+	 * zero, and interrupts are enabled.  AL carries the boot-device
+	 * byte into this tail only so it can be published in the work
+	 * area first; the IPL itself is entered with AX = 0000h.
+	 */
+fdd_boot_enter:
+	xorw	%cx, %cx
+	movw	%cx, %ds
+	movb	%al, BOOT_DEVICE
 	xorw	%ax, %ax
-	movw	%ax, %ds
-	movb	$0x30, BOOT_DEVICE
-	movw	$0x0030, %ax
-	cli
-	ljmp	$0x07c0, $0x0000
+	movw	%ax, %es
+	xorw	%bx, %bx
+	xorw	%dx, %dx
+	xorw	%si, %si
+	xorw	%di, %di
+	xorw	%bp, %bp
+	cld
+	sti
+	ljmp	$0x1fe0, $0x0000
 
 fdd_boot_failed:
 	xorw	%ax, %ax
