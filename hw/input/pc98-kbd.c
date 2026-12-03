@@ -429,6 +429,46 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
 }
 
 /*
+ * Some frontends (SDL) report a key's unshifted character no matter
+ * whether Shift is held, unlike frontends that report the produced
+ * character (GTK).  When the user is holding Shift, translate such a
+ * keysym through the US layout's shifted level first: the SDL keysym
+ * namespace itself follows the US layout.  A keysym that already is
+ * a shifted character is not in the table's left column, so
+ * character-reporting frontends are unaffected.
+ */
+static uint32_t pc98_kbd_us_shifted(uint32_t keysym)
+{
+    if (keysym >= 'a' && keysym <= 'z') {
+        return keysym - 'a' + 'A';
+    }
+    switch (keysym) {
+    case '1': return '!';
+    case '2': return '@';
+    case '3': return '#';
+    case '4': return '$';
+    case '5': return '%';
+    case '6': return '^';
+    case '7': return '&';
+    case '8': return '*';
+    case '9': return '(';
+    case '0': return ')';
+    case '-': return '_';
+    case '=': return '+';
+    case '[': return '{';
+    case ']': return '}';
+    case ';': return ':';
+    case 0x27: return '"';   /* apostrophe key */
+    case ',': return '<';
+    case '.': return '>';
+    case '/': return '?';
+    case 0x60: return '~';   /* grave key */
+    case 0x5c: return '|';   /* backslash key */
+    }
+    return 0;
+}
+
+/*
  * The input layer hands us the character the host layout produced (keysym)
  * before the event, while the event itself carries only a physical keycode.
  * Search the PC-98 JIS tables for a key and shift level that produce that
@@ -458,6 +498,16 @@ static unsigned int pc98_kbd_keycode_from_keysym(DeviceState *dev,
     s->pending_valid = false;
     if (keysym == 0xa5) { /* Yen sign on macOS layouts */
         keysym = '\\';
+    }
+    if (s->host_shift) {
+        uint32_t shifted = pc98_kbd_us_shifted(keysym);
+
+        if (shifted && pc98_kbd_char_to_key(shifted, &code, &shift)) {
+            s->pending_code = code;
+            s->pending_shift = shift;
+            s->pending_valid = true;
+            return keycode;
+        }
     }
     if (pc98_kbd_char_to_key(keysym, &code, &shift)) {
         s->pending_code = code;
