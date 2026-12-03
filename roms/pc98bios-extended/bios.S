@@ -1478,6 +1478,8 @@ int18:
 	je	int18_graph_area
 	cmpb	$0x43, %ah
 	je	int18_graph_palette
+	cmpb	$0x4d, %ah
+	je	int18_pegc_mode
 	jmp	int18_return
 
 int18_key_wait:
@@ -5506,6 +5508,54 @@ crt30_invalid:
 	popw	%bx
 	movw	$0x0001, %ax		/* AH=00h, AL=01h */
 	movb	$0x01, %bh
+	jmp	int18_return
+
+	/*
+	 * PC-9821 256-colour mode control: CH=1 engages the analogue
+	 * 256-colour extension, CH=0 releases it.  The genuine handler
+	 * gates on a POST-maintained flag and on the CRT BIOS work area
+	 * reporting the 400-line screen class; the presence test used
+	 * here is the port 9A0h selector-0Ah readback (see pegc_probe),
+	 * and the flip-flop sequences are the ones crt30_analog_on/off
+	 * already perform for INT 18h AH=30h.  No register is changed
+	 * and no return value is produced.  For CH=0 the work byte is
+	 * reduced to its bit 7 plus bit 2, as the genuine handler does;
+	 * for any other CH only bit 2 is set.
+	 */
+int18_pegc_mode:
+	pushw	%ax
+	pushw	%dx
+	movb	0x0597, %al
+	andb	$0x03, %al
+	cmpb	$0x02, %al
+	jne	1f
+	movw	$GDC_MODE_STATUS, %dx
+	movb	$0x0a, %al		/* PEGC mode-presence selector */
+	outb	%al, %dx
+	inb	%dx, %al
+	testb	$0x01, %al
+	jz	1f
+	cmpb	$0, %ch
+	je	2f
+	cmpb	$1, %ch
+	je	3f
+	orb	$0x04, CRT_GRAPH_MODE + 1
+	jmp	1f
+2:
+	movb	CRT_GRAPH_MODE + 1, %al
+	andb	$0x80, %al
+	pushw	%ax
+	call	crt30_analog_off
+	andb	$0x80, CRT_GRAPH_MODE + 1
+	popw	%ax
+	orb	%al, CRT_GRAPH_MODE + 1
+	orb	$0x04, CRT_GRAPH_MODE + 1
+	jmp	1f
+3:
+	call	crt30_analog_on
+1:
+	popw	%dx
+	popw	%ax
 	jmp	int18_return
 
 crt30_analog_on:
