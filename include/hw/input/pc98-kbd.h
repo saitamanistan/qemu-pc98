@@ -23,9 +23,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(Pc98KbdState, PC98_KBD)
  * with the FEP on, while still showing the normal page-0 indicators when
  * the FEP is off or a Ctrl+XFER toggle is in progress.
  *
+ * pc98_kbd_fep_tracked records that a Ctrl+XFER toggle has actually been
+ * seen, so the tracked on/off state in pc98_kbd_fep_active is known to
+ * be in sync with the guest FEP.  Until then the video device falls
+ * back to guessing the FEP state from the status row's contents, which
+ * also covers FEPs that were already active before any toggle key was
+ * pressed.
+ *
  * They are not guest-visible state.
  */
 extern bool pc98_kbd_fep_active;
 extern bool pc98_kbd_ctrl_xfer;
+extern bool pc98_kbd_fep_tracked;
 
 #endif
