@@ -4335,6 +4335,28 @@ static void update_palette(VGAState *s)
 }
 
 /*
+ * A status row with nothing in it at all belongs to an FEP that has
+ * been switched on but has not painted its guide yet (an FEP inside
+ * an application may not write the row until the first input).  The
+ * tracked state alone cannot tell that apart from an active FEP, so
+ * the caller falls back to the page-0 row until something appears;
+ * a painted guide, even a stale one, is never blank.
+ */
+static bool text_status_line_is_blank(VGAState *s)
+{
+    int i;
+
+    for (i = 0; i < 80; i++) {
+        uint16_t cell = *(uint16_t *)(s->tvram + 0x1f00 + i * 2);
+
+        if (cell != 0x0000 && cell != 0x0020) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
  * NECAI writes a ten-cell resident label ("R" followed by three wide
  * characters and "@") at the left of the 25th row and appends the mode
  * indicators to the right.  Switching the FEP off clears only the
@@ -4423,19 +4445,31 @@ static void render_chr_screen(VGAState *s)
             uint32_t base;
 
             /*
-             * A row with mode indicators belongs to an active FEP.  While
-             * Ctrl is held NECAI clears those indicators, so keep the FEP
-             * row when the FEP is known to be on.  A Ctrl+XFER toggle in
-             * flight must not change the row mid-press: leave the previous
-             * display until Ctrl is released, when the new state (payload
-             * or page 0) becomes visible.  A label-only row with the FEP
-             * off is stale and falls back to the page-0 indicators.
+             * Once a Ctrl+XFER toggle has been seen, the keyboard
+             * device's tracked FEP state decides the row; the contents
+             * of the row itself cannot be trusted, because an FEP that
+             * leaves its guide behind looks exactly like an active one.
+             * Before any toggle, decide from the row: a row with mode
+             * indicators belongs to an active FEP.  While Ctrl is held
+             * NECAI clears those indicators, so keep the FEP row when
+             * the FEP is known to be on.  Once tracking has begun, the
+             * tracked state applies from the moment the toggle key is
+             * pressed, so the row changes together with the input mode
+             * rather than when Ctrl is released.  A label-only row with
+             * the FEP off is stale and
+             * falls back to the page-0 indicators.
              */
-            if (text_status_line_has_payload(s)) {
+            if (pc98_kbd_fep_tracked) {
+                bool active = pc98_kbd_fep_active;
+
+                if (active && text_status_line_is_blank(s)) {
+                    active = false;
+                }
+                base = active ? 0x1f00 : 0x0f00;
+            } else if (text_status_line_has_payload(s)) {
                 pc98_kbd_fep_active = true;
                 base = 0x1f00;
-            } else if (text_status_ctrl_held() && pc98_kbd_fep_active &&
-                       !pc98_kbd_ctrl_xfer) {
+            } else if (text_status_ctrl_held() && pc98_kbd_fep_active) {
                 base = 0x1f00;
             } else {
                 base = 0x0f00;

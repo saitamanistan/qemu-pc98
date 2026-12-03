@@ -117,6 +117,7 @@ struct Pc98MachineState {
     uint8_t memsw4;
     bool memsw_set;
     bool memsw4_set;
+    uint32_t dipsw;
     uint32_t brightness;
     char *basic_rom;
 
@@ -202,6 +203,33 @@ static void pc98_machine_set_memsw(Object *obj, Visitor *v,
     if (!errp || !*errp) {
         pms->memsw_set = true;
     }
+}
+
+static void pc98_machine_get_dipsw(Object *obj, Visitor *v,
+                                   const char *name, void *opaque,
+                                   Error **errp)
+{
+    Pc98MachineState *pms = PC98_MACHINE(obj);
+    uint32_t value = pms->dipsw;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void pc98_machine_set_dipsw(Object *obj, Visitor *v,
+                                   const char *name, void *opaque,
+                                   Error **errp)
+{
+    Pc98MachineState *pms = PC98_MACHINE(obj);
+    uint32_t value = pms->dipsw;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value > 0xffffff) {
+        error_setg(errp, "dipsw must fit in 24 bits (SW1 in bits 7:0)");
+        return;
+    }
+    pms->dipsw = value;
 }
 
 static void pc98_machine_get_brightness(Object *obj, Visitor *v,
@@ -554,6 +582,12 @@ static void pc98_devices_init(Pc98MachineState *pms)
 
     /* system port (RTC IRQ15) */
     sysdev = isa_new(TYPE_PC98_SYS);
+    qdev_prop_set_uint8(DEVICE(sysdev), "dipsw1",
+                        (uint8_t)pms->dipsw);
+    qdev_prop_set_uint8(DEVICE(sysdev), "dipsw2",
+                        (uint8_t)(pms->dipsw >> 8));
+    qdev_prop_set_uint8(DEVICE(sysdev), "dipsw3",
+                        (uint8_t)(pms->dipsw >> 16));
     isa_realize_and_unref(sysdev, isa_bus, &error_fatal);
     qdev_connect_gpio_out(DEVICE(sysdev), 0, x86ms->gsi[15]);
     pms->sys = PC98_SYS(sysdev);
@@ -772,6 +806,9 @@ static void pc98_machine_instance_init(Object *obj)
     pms->memsw4 = 0x08;
     pms->memsw = 0x6e00000100040548ULL;
 
+    /* NP21W's default DIP switch banks, packed SW1 in the low byte. */
+    pms->dipsw = 0x007b733e;
+
     /* Display brightness: 100% leaves the rendering unmodified. */
     pms->brightness = 100;
 }
@@ -858,6 +895,14 @@ static void pc98_class_init(ObjectClass *oc, const void *data)
         oc, "memsw",
         "Eight memory-switch bytes, MSW1 in bits 7:0 "
         "(factory default: 6e00000100040548)");
+
+    object_class_property_add(oc, "dipsw", "uint32",
+                              pc98_machine_get_dipsw,
+                              pc98_machine_set_dipsw,
+                              NULL, NULL);
+    object_class_property_set_description(
+        oc, "dipsw",
+        "Three DIP switch bytes packed as 0x00SW3SW2SW1 (default: 007b733e)");
 
     object_class_property_add(oc, "brightness", "uint32",
                               pc98_machine_get_brightness,

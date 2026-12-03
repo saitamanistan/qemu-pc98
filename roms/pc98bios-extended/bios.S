@@ -701,6 +701,7 @@ crt_init:
 	outb	%al, $GDC_PALETTE_3
 	movb	$0x0f, CRT_RASTER	/* 400-line, 25-row text */
 	movb	$0x84, CRT_MODE
+	call	dipsw_crt_mode
 	movb	$0x00, CRT_CURSOR	/* blinking cursor */
 	call	gdc_cursor_form		/* initially hidden until AH=11h */
 	/*
@@ -1628,6 +1629,7 @@ int18_mode_set:
 	andb	$0x3f, %al
 	andb	$0xc0, CRT_MODE
 	orb	%al, CRT_MODE
+	call	dipsw_crt_mode
 	/*
 	 * Program the text GDC mode 1 from the mode value.  The helper
 	 * lives after the fixed option-ROM entries so this call cannot
@@ -5603,6 +5605,22 @@ crt30_data:
 	.byte	0x17, 0x1c, 0x13, 0x10	/* 480 lines, 20 rows */
 	.byte	0x12, 0x1f, 0x11, 0x10	/* 480 lines, 25 rows */
 	.byte	0x0f, 0x00, 0x0f, 0x10	/* 480 lines, 30 rows */
+
+/* Select the CRT line mode from DIPSW1-1 for POST and INT 18h/AH=0Ah. */
+dipsw_crt_mode:
+	pushw	%ax
+	inb	$0x33, %al
+	testb	$0x08, %al
+	jz	1f
+	orb	$0x80, CRT_MODE
+	movb	$0x0f, CRT_RASTER
+	jmp	2f
+1:
+	andb	$0x7f, CRT_MODE
+	movb	$0x07, CRT_RASTER
+2:
+	popw	%ax
+	ret
 
 	.org	0x17ff0
 	ljmp	$BIOS_SEG, $0x0000
