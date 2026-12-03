@@ -4452,20 +4452,15 @@ static void render_chr_screen(VGAState *s)
              * Before any toggle, decide from the row: a row with mode
              * indicators belongs to an active FEP.  While Ctrl is held
              * NECAI clears those indicators, so keep the FEP row when
-             * the FEP is known to be on.  A Ctrl+XFER toggle in flight
-             * must not change the row mid-press: leave the previous
-             * display until Ctrl is released, when the new state becomes
-             * visible.  A label-only row with the FEP off is stale and
+             * the FEP is known to be on.  Once tracking has begun, the
+             * tracked state applies from the moment the toggle key is
+             * pressed, so the row changes together with the input mode
+             * rather than when Ctrl is released.  A label-only row with
+             * the FEP off is stale and
              * falls back to the page-0 indicators.
              */
             if (pc98_kbd_fep_tracked) {
-                /*
-                 * While the toggle chord is still held, keep showing
-                 * the previous state; the new one becomes visible when
-                 * Ctrl is released.
-                 */
-                bool active = pc98_kbd_ctrl_xfer ? !pc98_kbd_fep_active
-                                                 : pc98_kbd_fep_active;
+                bool active = pc98_kbd_fep_active;
 
                 if (active && text_status_line_is_blank(s)) {
                     active = false;
@@ -4474,8 +4469,7 @@ static void render_chr_screen(VGAState *s)
             } else if (text_status_line_has_payload(s)) {
                 pc98_kbd_fep_active = true;
                 base = 0x1f00;
-            } else if (text_status_ctrl_held() && pc98_kbd_fep_active &&
-                       !pc98_kbd_ctrl_xfer) {
+            } else if (text_status_ctrl_held() && pc98_kbd_fep_active) {
                 base = 0x1f00;
             } else {
                 base = 0x0f00;
