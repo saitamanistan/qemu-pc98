@@ -27,7 +27,7 @@ typedef struct VGAState Pc98VgaState;
 Pc98VgaState *pc98_vga_init(MemoryRegion *system_io, qemu_irq irq,
                             bool pegc_post_compat,
                             bool pegc_enabled,
-                            uint8_t memsw4,
+                            uint64_t memsw,
                             uint32_t brightness,
                             Pc98VgaRegions *regions);
 

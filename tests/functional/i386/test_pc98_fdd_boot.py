@@ -739,11 +739,19 @@ class PC98FddBootTest(QemuSystemTest):
     def test_compat_bios_memsw_sound_byte(self):
         # The memory switches are published in the text window at
         # A3FE2h with a stride of 4; byte 3 (A3FEEh) carries the
-        # expansion-board switches.  The machine default publishes
-        # 08h there (the expansion sound board in use) and the IPL
-        # exits 0x2a; with memsw4=0 the same IPL exits 0x2b.
-        self.boot_floppy('memsw.raw', 1200 * 1024, ipl=self.MEMSW_IPL)
+        # expansion-board switches.  The factory default has bit 3
+        # clear, memsw4=08 sets it through the compatibility alias,
+        # and memsw4=0 clears it.
         image = self.scratch_file('memsw.raw')
+        with open(image, 'wb') as floppy:
+            floppy.truncate(1200 * 1024)
+            floppy.write(self.MEMSW_IPL)
+        proc = self.boot_proc(image, 'raw')
+        self.assertEqual(proc.returncode, (0x2b << 1) | 1,
+                         'factory MSW4 was not clear:\n' + proc.stdout)
+        proc = self.boot_proc(image, 'raw', machine='pc9821,memsw4=8')
+        self.assertEqual(proc.returncode, self.DEBUG_EXIT_STATUS,
+                         'memsw4=8 did not reach the IPL:\n' + proc.stdout)
         proc = self.boot_proc(image, 'raw', machine='pc9821,memsw4=0')
         self.assertEqual(proc.returncode, (0x2b << 1) | 1,
                          'memsw4=0 did not reach the IPL:\n' + proc.stdout)
