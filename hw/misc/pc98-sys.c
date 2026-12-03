@@ -89,6 +89,9 @@ struct Pc98SysState {
     uint8_t sys_b;
     uint8_t sys_c;
     uint8_t sys_ctrlword;
+    uint8_t dipsw1;
+    uint8_t dipsw2;
+    uint8_t dipsw3;
     int     sys_c_probe;
     qemu_irq serial_irq_enable[3];
 
@@ -313,7 +316,7 @@ static uint32_t pc98_sysppi_a_read(void *opaque, uint32_t addr)
 {
     Pc98SysState *s = opaque;
 
-    return (s->sys_ctrlword & 0x10) ? 0x73 : s->sys_a;
+    return (s->sys_ctrlword & 0x10) ? s->dipsw2 : s->sys_a;
 }
 
 static void pc98_sysppi_b_write(void *opaque, uint32_t addr, uint32_t value)
@@ -329,9 +332,9 @@ static uint32_t pc98_sysppi_b_read(void *opaque, uint32_t addr)
 
     /* In serial-readback mode bit 0 exposes the calendar output bit. */
     if (s->sys_ctrlword & 0x02) {
-        return 0xf8 | (s->cal_out & 1);
+        return 0xf0 | (((~s->dipsw1) & 1) << 3) | (s->cal_out & 1);
     }
-    return s->sys_a;
+    return (s->sys_a & ~0x08) | (((~s->dipsw1) & 1) << 3);
 }
 
 static void pc98_sysppi_c_write(void *opaque, uint32_t addr, uint32_t value)
@@ -488,6 +491,36 @@ static uint8_t sdip_index(Pc98SysState *s, uint32_t addr)
     return (s->sdip_bank & 0x40) ? nibble + 8 : nibble - 4;
 }
 
+static uint32_t pc98_dipsw_read(Pc98SysState *s, uint32_t addr)
+{
+    uint8_t value;
+
+    switch (addr) {
+    case 0x841e:
+        value = s->dipsw1 & 0xfc;
+        value |= (__builtin_parity((unsigned int)value) == 0);
+        return value;
+    case 0x851e:
+        value = s->dipsw2 & 0xef;
+        value |= (__builtin_parity((unsigned int)value) == 0) ? 0x10 : 0;
+        return value;
+    case 0x861e:
+        value = s->dipsw3 & 0x7f;
+        value |= (__builtin_parity((unsigned int)value) == 0) ? 0x80 : 0;
+        return value;
+    case 0x871e:
+        value = (s->dipsw2 & 0x10) << 1;
+        value |= (__builtin_parity((unsigned int)value) == 0) ? 0x80 : 0;
+        return value;
+    case 0x8e1e:
+        value = (s->dipsw3 & 0x80) >> 3;
+        value |= (__builtin_parity((unsigned int)value) == 0) ? 0x80 : 0;
+        return value;
+    default:
+        return 0xff;
+    }
+}
+
 static void pc98_sdip_write(void *opaque, uint32_t addr, uint32_t value)
 {
     Pc98SysState *s = opaque;
@@ -499,6 +532,14 @@ static uint32_t pc98_sdip_read(void *opaque, uint32_t addr)
 {
     Pc98SysState *s = opaque;
 
+    switch (addr) {
+    case 0x841e:
+    case 0x851e:
+    case 0x861e:
+    case 0x871e:
+    case 0x8e1e:
+        return pc98_dipsw_read(s, addr);
+    }
     return s->sdip[sdip_index(s, addr)];
 }
 
@@ -650,6 +691,9 @@ static void pc98_sys_realize(DeviceState *dev, Error **errp)
 
 static const Property pc98_sys_properties[] = {
     DEFINE_PROP_BOOL("sysclock-5mhz", Pc98SysState, sysclock_5mhz, true),
+    DEFINE_PROP_UINT8("dipsw1", Pc98SysState, dipsw1, 0x7c),
+    DEFINE_PROP_UINT8("dipsw2", Pc98SysState, dipsw2, 0xce),
+    DEFINE_PROP_UINT8("dipsw3", Pc98SysState, dipsw3, 0xde),
 };
 
 static void pc98_sys_class_init(ObjectClass *klass, const void *data)
