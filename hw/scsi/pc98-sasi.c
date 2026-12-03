@@ -199,6 +199,50 @@ static uint8_t pc98_sasi_unit_mediatype(Pc98SasiState *s, int unit)
             return i;
         }
     }
+    /*
+     * Non-standard cylinder count with a standard head/sector layout:
+     * report the smallest standard type with the same head count whose
+     * cylinder count covers the unit (the largest such type when the
+     * unit is bigger than every entry).  CHS-to-LBA translation in the
+     * ROM depends only on heads and sectors, so it stays exact, and
+     * this device's own block-range check still bounds transfers by
+     * the declared geometry.  Without this fallback the ROM sees the
+     * type-7 pattern and refuses all CHS transfers, so disks whose
+     * geometry is not in the standard table cannot boot even though
+     * their layout is fully standard.
+     */
+    if (u->sectors == 33) {
+        int best = -1;
+
+        /* Smallest entry with this head count covering the unit. */
+        for (i = 0; i < (int)ARRAY_SIZE(pc98_sasi_drive_table); i++) {
+            if (u->heads != pc98_sasi_drive_table[i].heads) {
+                continue;
+            }
+            if (pc98_sasi_drive_table[i].cylinders >= u->cylinders &&
+                (best < 0 ||
+                 pc98_sasi_drive_table[i].cylinders <
+                     pc98_sasi_drive_table[best].cylinders)) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            /* Larger than every entry: largest for this head count. */
+            for (i = 0; i < (int)ARRAY_SIZE(pc98_sasi_drive_table); i++) {
+                if (u->heads != pc98_sasi_drive_table[i].heads) {
+                    continue;
+                }
+                if (best < 0 ||
+                    pc98_sasi_drive_table[i].cylinders >
+                        pc98_sasi_drive_table[best].cylinders) {
+                    best = i;
+                }
+            }
+        }
+        if (best >= 0) {
+            return best;
+        }
+    }
     return 7;
 }
 
