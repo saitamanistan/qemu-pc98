@@ -1,6 +1,7 @@
 /*
  * Free PC-98 SASI option ROM
  * Copyright (C) 2026 Awe Morris
+ * Copyright (C) 2026 Kazuhiko Hotta
  *
  * This ROM implements the PC-98 common fixed-disk INT 1Bh interface
  * for the SASI hard-disk board (I/O ports 80h/82h, DMA channel 0,
