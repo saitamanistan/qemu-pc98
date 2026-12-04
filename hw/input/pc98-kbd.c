@@ -39,7 +39,10 @@
 #include "migration/vmstate.h"
 
 bool pc98_kbd_fep_active;
-bool pc98_kbd_ctrl_xfer;
+bool pc98_kbd_fep_tracked;
+
+/* Set while a Ctrl+XFER chord has already flipped the tracked state. */
+static bool pc98_kbd_fep_latch;
 
 /*
  * Alt has no PC-98 counterpart.  Track it so Alt + the top-left key can
@@ -257,15 +260,30 @@ static void kbd_set_guest_shift(Pc98KbdState *s, bool on)
 }
 
 /*
- * Ctrl+XFER toggles the FEP.  Remember the new state, and that a toggle
- * happened during the current Ctrl press, so the display can keep the old
- * row until Ctrl is released.
+ * Ctrl+XFER toggles the FEP.  Remember the new state; the display
+ * follows it from the moment the key is pressed.  From the first
+ * toggle on, the tracked state is known to match the guest FEP, which
+ * the display relies on for FEPs that leave their status row behind
+ * when they switch off.
+ *
+ * Frontends deliver repeated makes while the key is held, so flip
+ * only on the first make of a chord.  The latch re-arms when XFER is
+ * released (and when Ctrl is released, in the Ctrl branch below), so
+ * the next press of the chord flips again.
  */
 static void pc98_kbd_note_fep_toggle(Pc98KbdState *s, uint8_t code, bool down)
 {
-    if (down && s->ctrl_down && code == 0x35) {
+    if (code != 0x35) {
+        return;
+    }
+    if (!down) {
+        pc98_kbd_fep_latch = false;
+        return;
+    }
+    if (s->ctrl_down && !pc98_kbd_fep_latch) {
         pc98_kbd_fep_active = !pc98_kbd_fep_active;
-        pc98_kbd_ctrl_xfer = true;
+        pc98_kbd_fep_tracked = true;
+        pc98_kbd_fep_latch = true;
     }
 }
 
@@ -328,9 +346,11 @@ static void pc98_kbd_event(DeviceState *dev, QemuConsole *src,
         if (evt->key.down && s->ctrl_down) {
             return;
         }
-        /* A new Ctrl press starts a fresh Ctrl+XFER window. */
-        pc98_kbd_ctrl_xfer = false;
         s->ctrl_down = evt->key.down;
+        if (!s->ctrl_down) {
+            /* The chord is over: re-arm the FEP toggle latch. */
+            pc98_kbd_fep_latch = false;
+        }
     }
     if (evt->key.down) {
         /*
@@ -656,7 +676,8 @@ static void pc98_kbd_reset(DeviceState *dev)
     pc98_kbd_alt_down = false;
     s->pending_valid = false;
     pc98_kbd_fep_active = false;
-    pc98_kbd_ctrl_xfer = false;
+    pc98_kbd_fep_tracked = false;
+    pc98_kbd_fep_latch = false;
     memset(s->sent_code, 0, sizeof(s->sent_code));
 
     s->cfg_phase = CFG_AWAIT_MODE;
