@@ -38,7 +38,6 @@
 #include "hw/display/pc98-pegc.h"
 #include "hw/display/pc98-vga.h"
 #include "hw/i386/pc98.h"
-#include "hw/input/pc98-kbd.h"
 #include "system/address-spaces.h"
 #include "system/ioport.h"
 #include "system/memory.h"
@@ -4334,68 +4333,6 @@ static void update_palette(VGAState *s)
     }
 }
 
-/*
- * A status row with nothing in it at all belongs to an FEP that has
- * been switched on but has not painted its guide yet (an FEP inside
- * an application may not write the row until the first input).  The
- * tracked state alone cannot tell that apart from an active FEP, so
- * the caller falls back to the page-0 row until something appears;
- * a painted guide, even a stale one, is never blank.
- */
-static bool text_status_line_is_blank(VGAState *s)
-{
-    int i;
-
-    for (i = 0; i < 80; i++) {
-        uint16_t cell = *(uint16_t *)(s->tvram + 0x1f00 + i * 2);
-
-        if (cell != 0x0000 && cell != 0x0020) {
-            return false;
-        }
-    }
-    return true;
-}
-
-/*
- * NECAI writes a ten-cell resident label ("R" followed by three wide
- * characters and "@") at the left of the 25th row and appends the mode
- * indicators to the right.  Switching the FEP off clears only the
- * indicators and leaves the label behind, so a row with nothing after the
- * label is a stale status line, not an active one.
- *
- * Treat a row with content beyond the label as active, which keeps the
- * command processor's key indicators from page 0 visible while the FEP
- * is off.  FEPs that fill the whole row are unaffected; the trade-off is
- * that a status line confined to the first ten cells would also be
- * treated as stale.
- */
-static bool text_status_line_has_payload(VGAState *s)
-{
-    int i;
-
-    for (i = 10; i < 80; i++) {
-        uint16_t cell = *(uint16_t *)(s->tvram + 0x1f00 + i * 2);
-
-        if (cell != 0x0000 && cell != 0x0020) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/*
- * The compatibility BIOS keeps the keyboard shift state in its work area
- * at 053Ah; bit 4 is Ctrl.  NECAI clears its mode indicators while Ctrl
- * is held, and the label-only row must stay selected then if the FEP is
- * on.  Without this check the display would fall back to the page-0 key
- * indicators on every Ctrl press.
- */
-static bool text_status_ctrl_held(void)
-{
-    return address_space_ldub(&address_space_memory, 0x053a,
-                              MEMTXATTRS_UNSPECIFIED, NULL) & 0x10;
-}
-
 static void render_chr_screen(VGAState *s)
 {
     int pl, bl, cl;
@@ -4421,65 +4358,6 @@ static void render_chr_screen(VGAState *s)
 
     addr = gdc_get_address(&s->gdc_chr, 2, 0x1fff, bl);
 
-    /*
-     * The compatibility BIOS puts the 25th row in its own partition at
-     * 1F00h (second text page, last row).  FEPs such as NECAI write their
-     * mode indicator there.  When it has no mode indicators, decide from
-     * the FEP and Ctrl state whether the row is still the FEP's or is the
-     * stale label left by switching it off; in the latter case keep
-     * showing the command processor's key indicators from page 0.
-     *
-     * Only partition 1 is touched, and only when it starts at 1F00h, so
-     * guests that use other display-area layouts are unaffected.  The
-     * check is repeated on every render because the FEP writes the status
-     * row directly to VRAM, which does not dirty the GDC scroll state.
-     */
-    {
-        uint32_t ra = s->gdc_chr.ra[4] | ((uint32_t)s->gdc_chr.ra[5] << 8) |
-                      ((uint32_t)s->gdc_chr.ra[6] << 16) |
-                      ((uint32_t)s->gdc_chr.ra[7] << 24);
-        uint32_t sad = (ra << 1) & 0x1fff;
-        uint32_t len = (ra >> 20) & 0x3ff;
-
-        if (sad == 0x1f00 && len) {
-            uint32_t base;
-
-            /*
-             * Once a Ctrl+XFER toggle has been seen, the keyboard
-             * device's tracked FEP state decides the row; the contents
-             * of the row itself cannot be trusted, because an FEP that
-             * leaves its guide behind looks exactly like an active one.
-             * Before any toggle, decide from the row: a row with mode
-             * indicators belongs to an active FEP.  While Ctrl is held
-             * NECAI clears those indicators, so keep the FEP row when
-             * the FEP is known to be on.  Once tracking has begun, the
-             * tracked state applies from the moment the toggle key is
-             * pressed, so the row changes together with the input mode
-             * rather than when Ctrl is released.  A label-only row with
-             * the FEP off is stale and
-             * falls back to the page-0 indicators.
-             */
-            if (pc98_kbd_fep_tracked) {
-                bool active = pc98_kbd_fep_active;
-
-                if (active && text_status_line_is_blank(s)) {
-                    active = false;
-                }
-                base = active ? 0x1f00 : 0x0f00;
-            } else if (text_status_line_has_payload(s)) {
-                pc98_kbd_fep_active = true;
-                base = 0x1f00;
-            } else if (text_status_ctrl_held() && pc98_kbd_fep_active) {
-                base = 0x1f00;
-            } else {
-                base = 0x0f00;
-            }
-
-            for (x = 0; x < 80; x++) {
-                s->gdc_chr.address[24][x] = base + x * 2;
-            }
-        }
-    }
     addr2 = addr + 160 * (sur + sdr);
     gdc_get_cursor_address(&s->gdc_chr, 0x1fff,
                            &cursor_addr, &cursor_top, &cursor_bottom);
